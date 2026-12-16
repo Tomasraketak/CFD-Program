@@ -46,6 +46,7 @@ On Windows, double-click the launchers:
 | `Setup.bat` | Check the machine, install dependencies, fetch SU2 |
 | `Run-Demo.bat` | Build and mesh a sample rocket — no solver needed |
 | `AeroThermalStudio.bat` | Start the desktop application |
+| `Create-Desktop-Shortcut.bat` | Create a Desktop shortcut with the application icon |
 | `Check-Environment.bat` | Report the detected toolchain |
 | `Run-MCP-Server.bat` | MCP server for AI agents |
 | `Run-Tests.bat` | Run the test suite |

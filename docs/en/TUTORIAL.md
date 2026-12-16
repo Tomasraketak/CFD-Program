@@ -70,6 +70,7 @@ all the rendering work without it. Only running a flow solve needs it. See
 | File | What it does |
 |---|---|
 | `AeroThermalStudio.bat` | Starts the desktop program. This is the one you use daily |
+| `Create-Desktop-Shortcut.bat` | Creates a Desktop shortcut with the application icon |
 | `Setup.bat` | First-time installation |
 | `Check-Environment.bat` | Reports what is installed |
 | `Run-Demo.bat` | Builds and meshes a sample rocket — no solver needed |

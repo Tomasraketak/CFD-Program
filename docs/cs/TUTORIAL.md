@@ -71,6 +71,7 @@ samotný výpočet proudění. Viz [Řešení problémů](#řešení-problémů)
 | Soubor | Co dělá |
 |---|---|
 | `AeroThermalStudio.bat` | Spustí program. Tento používáte denně |
+| `Create-Desktop-Shortcut.bat` | Vytvoří zástupce na ploše s ikonkou programu |
 | `Setup.bat` | První instalace |
 | `Check-Environment.bat` | Vypíše, co je nainstalováno |
 | `Run-Demo.bat` | Vytvoří a vysíťuje ukázkovou raketu — bez řešiče |

@@ -2694,10 +2694,34 @@ class MainWindow(QtWidgets.QMainWindow):
         QtWidgets.QMessageBox.information(self, "Environment", "\n".join(lines))
 
 
+def _application_icon() -> QtGui.QIcon:
+    """Return the AeroThermalStudio application icon if the asset exists."""
+    assets_dir = Path(__file__).resolve().parent.parent / "assets"
+    for name in ("AeroThermalStudio.ico", "AeroThermalStudio.png"):
+        path = assets_dir / name
+        if path.is_file():
+            icon = QtGui.QIcon(str(path))
+            if not icon.isNull():
+                return icon
+    return QtGui.QIcon()
+
+
 def build_application(argv: list[str] | None = None) -> QtWidgets.QApplication:
     """Create the QApplication with the theme applied."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "AeroThermalStudio.Desktop"
+            )
+        except Exception:
+            pass
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(argv or [])
     app.setApplicationName(APP_NAME)
+    icon = _application_icon()
+    if not icon.isNull():
+        app.setWindowIcon(icon)
     app.setStyle("Fusion")
     app.setStyleSheet(STYLESHEET + _arrow_rules())
     return app
