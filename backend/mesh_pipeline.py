@@ -2628,8 +2628,16 @@ def _assemble(
             MARKER_FARFIELD, VTK_TRIANGLE, tet_map[farfield_triangles][:, ::-1]
         )
 
-    mesh.validate()
+    # Quality is measured on the merged numbering the wedges were built in,
+    # before orphan nodes are dropped and the mesh renumbered.
     quality = prism_quality(merged_points, wedges)
+    removed_nodes, removed_faces = mesh.drop_unused_nodes()
+    if removed_nodes or removed_faces:
+        prisms.warnings.append(
+            f"dropped {removed_nodes} nodes and {removed_faces} wall faces no "
+            "cell touches (pockets sealed off by the boundary layers)"
+        )
+    mesh.validate()
     return mesh, quality
 
 

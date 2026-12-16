@@ -212,3 +212,42 @@ def test_triangles_to_marker_remaps_indices():
     mapping = np.array([5, 6, 7])
     assert triangles_to_marker(triangles, mapping).tolist() == [[5, 6, 7]]
     assert triangles_to_marker(triangles).tolist() == [[0, 1, 2]]
+
+
+def test_orphan_nodes_are_dropped_and_the_mesh_renumbered():
+    """SU2 rejects nodes no cell uses ("Mismatch between NPOIN ...")."""
+    points = np.array(
+        [[0, 0, 0], [9, 9, 9], [1, 0, 0], [0, 1, 0], [0, 0, 1]], dtype=float
+    )
+    mesh = SU2Mesh(points=points)
+    mesh.add_volume(VTK_TETRA, np.array([[0, 2, 3, 4]]))
+    mesh.add_marker("WALL", VTK_TRIANGLE, np.array([[0, 2, 3]]))
+    assert mesh.drop_unused_nodes() == (1, 0)
+    assert mesh.node_count == 4
+    assert mesh.volume_blocks[0].connectivity.tolist() == [[0, 1, 2, 3]]
+    assert mesh.markers["WALL"][0].connectivity.tolist() == [[0, 1, 2]]
+    assert mesh.drop_unused_nodes() == (0, 0)
+
+
+def test_wall_faces_in_a_sealed_pocket_are_dropped_with_their_nodes():
+    """A pocket no cell reaches leaves wall faces SU2 cannot attach to a cell."""
+    points = np.array(
+        [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [5, 5, 5], [6, 5, 5], [5, 6, 5]],
+        dtype=float,
+    )
+    mesh = SU2Mesh(points=points)
+    mesh.add_volume(VTK_TETRA, np.array([[0, 1, 2, 3]]))
+    mesh.add_marker("WALL", VTK_TRIANGLE, np.array([[0, 1, 2], [4, 5, 6]]))
+    assert mesh.drop_unused_nodes() == (3, 1)
+    assert mesh.node_count == 4
+    assert mesh.markers["WALL"][0].connectivity.tolist() == [[0, 1, 2]]
+
+
+def test_a_wall_face_on_used_nodes_but_on_no_cell_is_dropped():
+    """A pocket floor whose nodes all sit on cells, but no cell on the face."""
+    points = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], dtype=float)
+    mesh = SU2Mesh(points=points)
+    mesh.add_volume(VTK_TETRA, np.array([[0, 1, 2, 3]]))
+    mesh.add_marker("WALL", VTK_TRIANGLE, np.array([[0, 1, 2], [1, 2, 3], [0, 1, 1]]))
+    assert mesh.drop_unused_nodes() == (0, 1)
+    assert mesh.markers["WALL"][0].connectivity.tolist() == [[0, 1, 2], [1, 2, 3]]
