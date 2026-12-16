@@ -369,3 +369,16 @@ def test_healing_a_face_tells_the_caller_to_collect_tags_again(monkeypatch):
         assert pipeline._generate_surface_mesh(walls, report, lambda _: None, split=True) is True
         assert pipeline._generate_surface_mesh(walls, report, lambda _: None, split=True) is False
     assert any("healed individually" in note for note in report.notes)
+
+
+def test_a_wall_that_crosses_itself_is_located_for_the_operator():
+    """Fewer prism layers cannot cure a wall that already crosses itself."""
+    points = np.array(
+        [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0.2, 0.2, -0.5], [0.2, 0.2, 0.5], [0.6, 0.2, 0.0]],
+        dtype=float,
+    )
+    crossing = np.array([[0, 1, 2], [3, 4, 5]])
+    summary = pipeline._wall_crossing_summary(points, crossing)
+    assert summary.startswith("at 2 triangles")
+    assert "mm from the nose" in summary
+    assert pipeline._wall_crossing_summary(points, crossing[:1]) == ""

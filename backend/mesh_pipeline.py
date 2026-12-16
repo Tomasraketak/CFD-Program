@@ -37,6 +37,7 @@ from backend.prism_layers import (
     PrismLayerResult,
     diagnose_surface,
     extrude_prism_layers,
+    front_self_intersections,
 )
 from backend.su2_mesh import (
     VTK_PYRAMID,
@@ -2274,6 +2275,18 @@ def _mesh_once(
             # thinner stack is a far better answer than no mesh at all.
             if not _is_shell_intersection(error) or layers <= _MIN_FALLBACK_LAYERS:
                 raise
+            crossing = _wall_crossing_summary(stage.wall_points, stage.wall_triangles)
+            if crossing:
+                # The wall itself crosses itself, so the shell built on it
+                # will too however thin the stack: fewer layers only spends
+                # more minutes failing the same way.
+                raise MeshPipelineError(
+                    f"{error}. The body surface itself crosses itself {crossing}; "
+                    "this is a geometry problem (a part lying on the body with a "
+                    "sliver gap or a tangential contact), so fewer prism layers "
+                    "cannot fix it. Sink the part a few millimetres into the body "
+                    "or lift it clear of it."
+                ) from error
             layers -= 1
             notify(
                 f"the prism shell crosses itself ({error}) — retrying with "
@@ -2333,6 +2346,30 @@ def _is_shell_intersection(error: Exception) -> bool:
     """True when the tet mesher rejected a self-intersecting prism shell."""
     text = str(error).lower()
     return any(phrase in text for phrase in _SHELL_INTERSECTION_FAILURES)
+
+
+def _wall_crossing_summary(points: np.ndarray, triangles: np.ndarray) -> str:
+    """Where the wall triangulation crosses itself, or "" when it does not.
+
+    Reported as distances from the nose (solver x) and azimuths, grouped in
+    10 mm bands, so the operator can find the offending part in CAD.
+    """
+    crossing = front_self_intersections(points, triangles)
+    if not len(crossing):
+        return ""
+    centres = points[triangles[crossing]].mean(axis=1)
+    bands: dict[int, list[float]] = {}
+    for centre in centres:
+        band = int(round(centre[0] * 100.0))
+        bands.setdefault(band, []).append(
+            math.degrees(math.atan2(centre[1], centre[2])) % 360.0
+        )
+    busiest = sorted(bands.items(), key=lambda item: -len(item[1]))[:5]
+    places = ", ".join(
+        f"{band * 10} mm from the nose ({len(angles)} triangles)"
+        for band, angles in sorted(busiest)
+    )
+    return f"at {len(crossing)} triangles, mostly {places}"
 
 
 def _extrude(
