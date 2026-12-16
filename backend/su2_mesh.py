@@ -167,6 +167,92 @@ class SU2Mesh:
         if block.count:
             self.markers.setdefault(name, []).append(block)
 
+    def drop_unused_nodes(self) -> tuple[int, int]:
+        """Remove boundary faces and nodes no volume cell uses, and renumber.
+
+        SU2 stops on either: a boundary triangle that is not a face of any
+        cell ("The surface element doesn't have an associated volume
+        element") and a node no cell references ("Mismatch between NPOIN
+        and number of points listed in mesh file"). Both appear when a
+        pocket of wall is sealed off by the boundary layers growing across
+        its mouth (between two landing-leg hinges 4 mm apart, say): the tet
+        mesher fills only the region connected to the farfield, so no cell
+        reaches the pocket floor.
+
+        Returns
+        -------
+        tuple
+            The number of nodes removed and of boundary faces removed.
+        """
+        if not self.volume_blocks:
+            return 0, 0
+        dropped_faces = self._drop_faces_without_cell()
+        used = np.zeros(self.node_count, dtype=bool)
+        for block in self.volume_blocks:
+            used[block.connectivity.ravel()] = True
+        removed = int(self.node_count - np.count_nonzero(used))
+        if not removed:
+            return 0, dropped_faces
+        for blocks in self.markers.values():
+            for block in blocks:
+                if not np.all(used[block.connectivity]):  # pragma: no cover - faces were checked
+                    raise MeshAssemblyError("a boundary face uses a node no cell touches")
+        renumber = np.full(self.node_count, -1, dtype=np.int64)
+        renumber[used] = np.arange(self.node_count - removed)
+        self.points = np.ascontiguousarray(self.points[used])
+        self.volume_blocks = [
+            ElementBlock(block.element_type, renumber[block.connectivity])
+            for block in self.volume_blocks
+        ]
+        self.markers = {
+            name: [ElementBlock(b.element_type, renumber[b.connectivity]) for b in blocks]
+            for name, blocks in self.markers.items()
+        }
+        return removed, dropped_faces
+
+    def _drop_faces_without_cell(self) -> int:
+        """Drop boundary triangles that are not a face of any volume cell.
+
+        A pocket floor can have every node on a cell (its rim) and still no
+        cell on the face itself; SU2 stops on such a face ("The surface
+        element doesn't have an associated volume element").
+        """
+        corner_sets = {
+            VTK_TETRA: [(0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3)],
+            VTK_WEDGE: [(0, 1, 2), (3, 4, 5)],
+            VTK_PYRAMID: [(0, 1, 4), (1, 2, 4), (2, 3, 4), (3, 0, 4)],
+        }
+        faces = []
+        for block in self.volume_blocks:
+            for corners in corner_sets.get(block.element_type, []):
+                faces.append(block.connectivity[:, corners])
+        if not faces:
+            return 0
+        known = np.unique(np.sort(np.concatenate(faces), axis=1), axis=0)
+        width = np.int64(self.node_count + 1)
+
+        def keys(triangles: np.ndarray) -> np.ndarray:
+            ordered = np.sort(triangles, axis=1).astype(np.int64)
+            return (ordered[:, 0] * width + ordered[:, 1]) * width + ordered[:, 2]
+
+        known_keys = keys(known)
+        dropped = 0
+        kept_markers: dict[str, list[ElementBlock]] = {}
+        for name, blocks in self.markers.items():
+            kept = []
+            for block in blocks:
+                if block.element_type != VTK_TRIANGLE:
+                    kept.append(block)
+                    continue
+                attached = np.isin(keys(block.connectivity), known_keys)
+                dropped += int(np.count_nonzero(~attached))
+                if np.any(attached):
+                    kept.append(ElementBlock(block.element_type, block.connectivity[attached]))
+            if kept:
+                kept_markers[name] = kept
+        self.markers = kept_markers
+        return dropped
+
     def validate(self) -> None:
         """Check internal consistency before writing.
 
