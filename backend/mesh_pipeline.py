@@ -1502,7 +1502,19 @@ def generate_mesh(
     for iteration in range(request.mesh.max_targeting_iterations + 1):
         attempts = iteration + 1
         notify(f"meshing attempt {attempts} (size scale {size_scale:.3f})")
-        attempt = _mesh_once(request, size_scale, notify, split=needs_split)
+        try:
+            attempt = _mesh_once(request, size_scale, notify, split=needs_split)
+        except MeshPipelineError as error:
+            if best is None:
+                raise
+            # A finished mesh from an earlier attempt is worth far more than
+            # a closer cell count: a size that happens to put a triangle
+            # across a narrow gap must not throw away a mesh that works.
+            notify(
+                f"attempt {attempts} failed ({error}) — keeping the mesh of "
+                f"{best['cell_count']} cells from the earlier attempt"
+            )
+            break
         needs_split = bool(attempt["split"])
         cells = attempt["cell_count"]
 
