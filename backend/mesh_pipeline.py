@@ -2273,8 +2273,9 @@ def _mesh_once(
             # The extrusion already refuses to fold its front over itself,
             # so this should not happen; if a corner still defeats it, a
             # thinner stack is a far better answer than no mesh at all.
-            if not _is_shell_intersection(error) or layers <= _MIN_FALLBACK_LAYERS:
-                raise
+            # Tetgen words a wall that crosses itself in more than one way
+            # ("overlapping facets", "could not recover boundary mesh"), so
+            # the wall is checked whatever the message.
             crossing = _wall_crossing_summary(stage.wall_points, stage.wall_triangles)
             if crossing:
                 # The wall itself crosses itself, so the shell built on it
@@ -2287,6 +2288,8 @@ def _mesh_once(
                     "cannot fix it. Sink the part a few millimetres into the body "
                     "or lift it clear of it."
                 ) from error
+            if not _is_shell_intersection(error) or layers <= _MIN_FALLBACK_LAYERS:
+                raise
             layers -= 1
             notify(
                 f"the prism shell crosses itself ({error}) — retrying with "
