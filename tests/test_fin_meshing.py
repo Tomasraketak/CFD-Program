@@ -382,3 +382,24 @@ def test_a_wall_that_crosses_itself_is_located_for_the_operator():
     assert summary.startswith("at 2 triangles")
     assert "mm from the nose" in summary
     assert pipeline._wall_crossing_summary(points, crossing[:1]) == ""
+
+
+def test_a_crack_of_near_coincident_nodes_in_the_wall_is_welded_shut():
+    """Two faces ending on nodes a fraction of a micron apart leave a crack.
+
+    The tet mesher leaks through such a crack and fills the inside of the
+    body (Daidalos V2 with landing legs); welding the nodes closes it.
+    """
+    # A closed tetrahedron surface whose last face uses a copy of node 0.
+    points = np.array(
+        [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [1e-8, 0, 0]], dtype=float
+    )
+    triangles = np.array([[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]])
+    cracked = triangles.copy()
+    cracked[2, 0] = 4
+    _, closed, counts, note = pipeline.close_wall_cracks(points, cracked, [3, 1], 0.1)
+    assert "welded 1" in note and "still open" not in note
+    assert counts == [3, 1]
+    edges = np.sort(np.concatenate([closed[:, [0, 1]], closed[:, [1, 2]], closed[:, [2, 0]]]), axis=1)
+    assert set(np.unique(edges, axis=0, return_counts=True)[1]) == {2}
+    assert pipeline.close_wall_cracks(points, triangles, [3, 1], 0.1)[3] == ""

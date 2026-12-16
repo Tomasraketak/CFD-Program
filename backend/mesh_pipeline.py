@@ -1256,6 +1256,134 @@ def extract_triangulation(
     return points, triangles, per_surface
 
 
+def close_wall_cracks(
+    points: np.ndarray,
+    triangles: np.ndarray,
+    counts: list[int],
+    reference_diameter: float,
+) -> tuple[np.ndarray, np.ndarray, list[int], str]:
+    """Weld near-coincident nodes and fill the tiny holes left in the wall.
+
+    Gmsh meshes each CAD face on its own; where a boolean left a sliver
+    face a few microns wide, neighbouring faces can end on nodes that are a
+    fraction of a micron apart instead of on shared ones. The wall then has
+    a crack, the prism shell built on it has the same crack, and the tet
+    mesher leaks through it and fills the inside of the body -- SU2 then
+    diverges at the first iteration. Nodes closer than a micron-scale
+    tolerance are merged, triangles that collapse are dropped, and any hole
+    still open is closed with a fan if it is small; the new triangles go to
+    the body block.
+
+    ``counts`` are the consecutive marker block sizes (body first). Returns
+    the repaired points, triangles and counts, and a note ("" if nothing
+    was done).
+    """
+    if not len(triangles):
+        return points, triangles, counts, ""
+
+    def open_edges(tris: np.ndarray) -> np.ndarray:
+        edges = np.sort(np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]]), axis=1)
+        unique, used = np.unique(edges, axis=0, return_counts=True)
+        return unique[used == 1]
+
+    if not len(open_edges(triangles)):
+        return points, triangles, counts, ""
+
+    tolerance = 1.0e-5 * reference_diameter
+    from scipy.spatial import cKDTree
+
+    tree = cKDTree(points)
+    parent = np.arange(len(points))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i, j in tree.query_pairs(tolerance, output_type="ndarray"):
+        a, b = find(int(i)), find(int(j))
+        if a != b:
+            parent[max(a, b)] = min(a, b)
+    roots = np.array([find(i) for i in range(len(points))])
+    welded = int(np.count_nonzero(roots != np.arange(len(points))))
+    triangles = roots[triangles]
+
+    block = np.repeat(np.arange(len(counts)), counts)
+    keep = (
+        (triangles[:, 0] != triangles[:, 1])
+        & (triangles[:, 1] != triangles[:, 2])
+        & (triangles[:, 0] != triangles[:, 2])
+    )
+    triangles, block = triangles[keep], block[keep]
+    # A pair of triangles that welded onto the same three nodes would leave
+    # a double layer; keep one.
+    _, first = np.unique(np.sort(triangles, axis=1), axis=0, return_index=True)
+    first = np.sort(first)
+    triangles, block = triangles[first], block[first]
+    dropped = int(len(keep) - len(triangles))
+
+    filled = 0
+    remaining = open_edges(triangles)
+    if len(remaining):
+        neighbours: dict[int, list[int]] = {}
+        for a, b in remaining:
+            neighbours.setdefault(int(a), []).append(int(b))
+            neighbours.setdefault(int(b), []).append(int(a))
+        seen: set[int] = set()
+        patches = []
+        limit = 0.1 * reference_diameter
+        for start in list(neighbours):
+            if start in seen or len(neighbours[start]) != 2:
+                continue
+            loop, previous, current = [start], None, start
+            seen.add(start)
+            while True:
+                options = [n for n in neighbours[current] if n != previous]
+                if not options or len(neighbours[current]) != 2:
+                    loop = []
+                    break
+                previous, current = current, options[0]
+                if current == start:
+                    break
+                if current in seen:
+                    loop = []
+                    break
+                seen.add(current)
+                loop.append(current)
+            if len(loop) < 3:
+                continue
+            ring = points[loop]
+            perimeter = float(np.linalg.norm(np.roll(ring, -1, axis=0) - ring, axis=1).sum())
+            if perimeter > limit:
+                continue
+            # Wind the fan like the triangles around the hole: an edge a->b
+            # used by a triangle is closed by the fan as b->a.
+            a, b = loop[0], loop[1]
+            used_forward = np.any(
+                (triangles == a) & (np.roll(triangles, -1, axis=1) == b)
+            )
+            order = loop[::-1] if used_forward else loop
+            patches.extend([order[0], order[k], order[k + 1]] for k in range(1, len(order) - 1))
+        if patches:
+            patch = np.asarray(patches, dtype=triangles.dtype)
+            triangles = np.concatenate([triangles, patch])
+            block = np.concatenate([block, np.zeros(len(patch), dtype=block.dtype)])
+            filled = len(patch)
+
+    order = np.argsort(block, kind="stable")
+    triangles, block = triangles[order], block[order]
+    counts = [int(np.count_nonzero(block == k)) for k in range(len(counts))]
+    points, triangles, _ = compact_triangulation(points, triangles)
+    still_open = len(open_edges(triangles))
+    note = (
+        f"closed cracks in the wall mesh: welded {welded} near-coincident nodes, "
+        f"dropped {dropped} collapsed triangles, filled {filled} triangles of small holes"
+        + (f"; {still_open} edges are still open" if still_open else "")
+    )
+    return points, triangles, counts, note
+
+
 def compact_triangulation(
     points: np.ndarray, triangles: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -1502,7 +1630,19 @@ def generate_mesh(
     for iteration in range(request.mesh.max_targeting_iterations + 1):
         attempts = iteration + 1
         notify(f"meshing attempt {attempts} (size scale {size_scale:.3f})")
-        attempt = _mesh_once(request, size_scale, notify, split=needs_split)
+        try:
+            attempt = _mesh_once(request, size_scale, notify, split=needs_split)
+        except MeshPipelineError as error:
+            if best is None:
+                raise
+            # A finished mesh from an earlier attempt is worth far more than
+            # a closer cell count: a size that happens to put a triangle
+            # across a narrow gap must not throw away a mesh that works.
+            notify(
+                f"attempt {attempts} failed ({error}) — keeping the mesh of "
+                f"{best['cell_count']} cells from the earlier attempt"
+            )
+            break
         needs_split = bool(attempt["split"])
         cells = attempt["cell_count"]
 
@@ -2051,7 +2191,18 @@ def _build_surface_mesh(
         if scale != 1.0:
             wall_points = wall_points * scale
 
-        marker_counts = [(MARKER_WALL_ROCKET, len(body_triangles))] + [
+        counts = [len(body_triangles)] + [info.triangle_count for info in fin_markers]
+        wall_points, wall_triangles, counts, closed = close_wall_cracks(
+            wall_points, wall_triangles, counts, metrics.reference_diameter_m
+        )
+        if closed:
+            notify(closed)
+            healing.notes.append(closed)
+        for info, count in zip(fin_markers, counts[1:]):
+            info.triangle_count = count
+        body_count = counts[0]
+
+        marker_counts = [(MARKER_WALL_ROCKET, body_count)] + [
             (info.name, info.triangle_count) for info in fin_markers
         ]
         fin_triangle_count = sum(info.triangle_count for info in fin_markers)
@@ -2059,7 +2210,7 @@ def _build_surface_mesh(
     return SurfaceStage(
         wall_points=wall_points,
         wall_triangles=wall_triangles,
-        airframe_triangle_count=len(body_triangles),
+        airframe_triangle_count=body_count,
         fin_triangle_count=fin_triangle_count,
         metrics=metrics,
         airframe_radius=airframe_radius,
@@ -2273,8 +2424,9 @@ def _mesh_once(
             # The extrusion already refuses to fold its front over itself,
             # so this should not happen; if a corner still defeats it, a
             # thinner stack is a far better answer than no mesh at all.
-            if not _is_shell_intersection(error) or layers <= _MIN_FALLBACK_LAYERS:
-                raise
+            # Tetgen words a wall that crosses itself in more than one way
+            # ("overlapping facets", "could not recover boundary mesh"), so
+            # the wall is checked whatever the message.
             crossing = _wall_crossing_summary(stage.wall_points, stage.wall_triangles)
             if crossing:
                 # The wall itself crosses itself, so the shell built on it
@@ -2287,6 +2439,8 @@ def _mesh_once(
                     "cannot fix it. Sink the part a few millimetres into the body "
                     "or lift it clear of it."
                 ) from error
+            if not _is_shell_intersection(error) or layers <= _MIN_FALLBACK_LAYERS:
+                raise
             layers -= 1
             notify(
                 f"the prism shell crosses itself ({error}) — retrying with "
@@ -2613,8 +2767,16 @@ def _assemble(
             MARKER_FARFIELD, VTK_TRIANGLE, tet_map[farfield_triangles][:, ::-1]
         )
 
-    mesh.validate()
+    # Quality is measured on the merged numbering the wedges were built in,
+    # before orphan nodes are dropped and the mesh renumbered.
     quality = prism_quality(merged_points, wedges)
+    removed_nodes, removed_faces = mesh.drop_unused_nodes()
+    if removed_nodes or removed_faces:
+        prisms.warnings.append(
+            f"dropped {removed_nodes} nodes and {removed_faces} wall faces no "
+            "cell touches (pockets sealed off by the boundary layers)"
+        )
+    mesh.validate()
     return mesh, quality
 
 

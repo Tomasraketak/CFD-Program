@@ -815,3 +815,31 @@ def test_the_nose_tip_is_put_at_the_origin(tmp_path):
     assert abs(low[0]) < 1e-3
     assert abs(high[0] - 0.54) < 1e-3
     assert abs(low[1] + high[1]) < 1e-3 and abs(low[2] + high[2]) < 1e-3
+
+
+@pytest.mark.slow
+def test_a_failed_targeting_attempt_keeps_the_earlier_mesh(capsule_step, tmp_path, monkeypatch):
+    """A later size that fails must not throw away a mesh that worked."""
+    import backend.mesh_pipeline as pipeline
+
+    real = pipeline._mesh_once
+    calls = {"n": 0}
+
+    def flaky(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] > 1:
+            raise pipeline.MeshPipelineError("overlapping facets at a fin root")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "_mesh_once", flaky)
+    monkeypatch.setattr(MeshParams, "target_band", lambda self: (10**8, 2 * 10**8))
+    notes: list[str] = []
+    result = generate_mesh(
+        capsule_request(capsule_step, mesh={"max_targeting_iterations": 3}),
+        tmp_path / "kept.su2",
+        progress=notes.append,
+    )
+    assert calls["n"] == 2
+    assert result.cell_count > 0
+    assert (tmp_path / "kept.su2").exists()
+    assert any("keeping the mesh" in note for note in notes)
