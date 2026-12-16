@@ -1915,44 +1915,84 @@ def _build_surface_mesh(
                     [tag for _, tag in gmsh.model.getEntities(3)], healing
                 )
 
-        body_volumes = [tag for _, tag in gmsh.model.getEntities(3)]
-        cad_metrics = _measure_geometry(body_volumes)
-        metrics = cad_metrics.scaled(scale)
+        def classify_and_size(report_notes: bool):
+            """Classify the wall faces and install the sizing fields on them."""
+            body_volumes = [tag for _, tag in gmsh.model.getEntities(3)]
+            cad_metrics = _measure_geometry(body_volumes)
+            metrics = cad_metrics.scaled(scale)
 
-        wall_tags = _wall_surface_tags(body_volumes)
-        airframe_tags, candidate_tags, cad_airframe_radius = classify_wall_surfaces(
-            wall_tags
-        )
-        if _is_fin(geometry):
-            # A fin on its own is all "fin"; splitting its faces by distance
-            # from an axis it does not have would be meaningless.
-            airframe_tags, candidate_tags = list(wall_tags), []
-        fin_points = [
-            np.asarray(to_solver(point), dtype=float) / scale for point in geometry.fin_points
-        ]
-        fin_groups, appendages, group_notes = select_fin_groups(
-            connected_face_groups(candidate_tags), cad_airframe_radius, fin_points
-        )
-        for note in group_notes:
-            notify(note)
-            healing.notes.append(note)
-        airframe_tags = sorted(airframe_tags + [tag for group in appendages for tag in group])
-        fin_tags = [tag for group in fin_groups for tag in group]
-        airframe_radius = cad_airframe_radius * scale
-        notify(
-            f"classified {len(airframe_tags)} airframe faces and {len(fin_groups)} "
-            f"fins of {len(fin_tags)} faces (airframe radius "
-            f"{airframe_radius * 1000:.1f} mm)"
-        )
+            wall_tags = _wall_surface_tags(body_volumes)
+            airframe_tags, candidate_tags, cad_airframe_radius = classify_wall_surfaces(
+                wall_tags
+            )
+            if _is_fin(geometry):
+                # A fin on its own is all "fin"; splitting its faces by distance
+                # from an axis it does not have would be meaningless.
+                airframe_tags, candidate_tags = list(wall_tags), []
+            fin_points = [
+                np.asarray(to_solver(point), dtype=float) / scale for point in geometry.fin_points
+            ]
+            fin_groups, appendages, group_notes = select_fin_groups(
+                connected_face_groups(candidate_tags), cad_airframe_radius, fin_points
+            )
+            if report_notes:
+                for note in group_notes:
+                    notify(note)
+                    healing.notes.append(note)
+            airframe_tags = sorted(airframe_tags + [tag for group in appendages for tag in group])
+            fin_tags = [tag for group in fin_groups for tag in group]
+            airframe_radius = cad_airframe_radius * scale
+            notify(
+                f"classified {len(airframe_tags)} airframe faces and {len(fin_groups)} "
+                f"fins of {len(fin_tags)} faces (airframe radius "
+                f"{airframe_radius * 1000:.1f} mm)"
+            )
 
-        # Sizing fields live in the model's coordinates, so they are built
-        # from the unscaled measurements.
-        _apply_sizing_fields(
-            airframe_tags, fin_tags, cad_metrics, request, size_scale
-        )
+            # Sizing fields live in the model's coordinates, so they are built
+            # from the unscaled measurements.
+            _apply_sizing_fields(
+                airframe_tags, fin_tags, cad_metrics, request, size_scale
+            )
+            return (
+                body_volumes, cad_metrics, metrics, wall_tags, airframe_tags,
+                fin_groups, fin_tags, cad_airframe_radius, airframe_radius,
+            )
+
+        (
+            body_volumes, cad_metrics, metrics, wall_tags, airframe_tags,
+            fin_groups, fin_tags, cad_airframe_radius, airframe_radius,
+        ) = classify_and_size(report_notes=True)
 
         with _timed(notify, "generating surface mesh"):
-            _generate_surface_mesh(wall_tags, healing, notify, split)
+            healed = _generate_surface_mesh(wall_tags, healing, notify, split)
+
+        if healed:
+            # Healing a face rebuilds it, and OpenCASCADE hands the rebuilt
+            # faces new tags: every tag collected above -- the wall list, the
+            # fin groups, the faces the sizing fields measure from -- may now
+            # name a face that no longer exists ("Surface 4863 does not
+            # exist"). Collect them again from the healed model, rebuild the
+            # sizing fields on the new faces and mesh once more, so the
+            # markers and the sizes follow the healed geometry.
+            previous = set(wall_tags)
+            for field in gmsh.model.mesh.field.list():
+                gmsh.model.mesh.field.remove(field)
+            (
+                body_volumes, cad_metrics, metrics, wall_tags, airframe_tags,
+                fin_groups, fin_tags, cad_airframe_radius, airframe_radius,
+            ) = classify_and_size(report_notes=False)
+            rebuilt = [tag for tag in wall_tags if tag not in previous]
+            for tag in rebuilt:
+                gmsh.model.mesh.setAlgorithm(2, tag, 1)
+            with _timed(notify, "re-meshing after healing (face tags changed)"):
+                gmsh.model.mesh.clear()
+                try:
+                    gmsh.model.mesh.generate(2)
+                except Exception as error:
+                    raise MeshPipelineError(
+                        "surface meshing failed again after healing "
+                        f"{len(rebuilt)} rebuilt face(s): {error}"
+                    ) from error
 
         points, _, per_surface = extract_triangulation(wall_tags)
 
@@ -2087,7 +2127,7 @@ def _deflection_of(centroid_solver: np.ndarray, turned: list[DeflectedFin]) -> f
 
 def _generate_surface_mesh(
     wall_tags: list[int], report: HealingReport, notify: callable, split: bool
-) -> None:
+) -> bool:
     """Surface-mesh the model, repairing only the faces that refuse.
 
     A failure is first narrowed down to the faces that cause it by meshing
@@ -2097,10 +2137,13 @@ def _generate_surface_mesh(
     body has been split already, with OpenCASCADE healing of just that face.
     A failure that survives all that is reported with the face's tag and
     type rather than as Gmsh's bare message.
+
+    Returns True when faces were healed: healing rebuilds them under new
+    tags, so the caller must collect its face tags again.
     """
     try:
         gmsh.model.mesh.generate(2)
-        return
+        return False
     except Exception as error:
         first_error = error
     failing = _failing_faces(wall_tags)
@@ -2120,7 +2163,7 @@ def _generate_surface_mesh(
             f"{len(failing)} face(s) were meshed with MeshAdapt after the "
             "default algorithm failed on them"
         )
-        return
+        return False
     except Exception:
         pass
     if not split:
@@ -2140,7 +2183,7 @@ def _generate_surface_mesh(
         gmsh.model.mesh.clear()
         gmsh.model.mesh.generate(2)
         report.notes.append(f"{len(failing)} face(s) healed individually before meshing")
-        return
+        return True
     except Exception:
         pass
     raise MeshPipelineError(

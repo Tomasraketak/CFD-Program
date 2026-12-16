@@ -333,3 +333,39 @@ def test_only_the_face_that_refuses_is_retried_with_meshadapt(monkeypatch):
     assert algorithms == {bad: 1}
     assert any("MeshAdapt" in note for note in report.notes)
     assert any(f"{bad}: Cylinder" in line for line in notes)
+
+
+def test_healing_a_face_tells_the_caller_to_collect_tags_again(monkeypatch):
+    """Healing rebuilds faces under new tags, so it must be reported.
+
+    The caller collected its wall, fin and sizing-field tags before meshing;
+    after a face is healed those tags can name faces that no longer exist
+    ("Surface 4863 does not exist" on a rocket with landing legs).
+    """
+    report = HealingReport()
+    with gmsh_session("heal_retags"):
+        occ = gmsh.model.occ
+        volume = occ.addCylinder(0.0, 0.0, 0.0, 0.3, 0.0, 0.0, 0.03)
+        occ.synchronize()
+        walls = pipeline._wall_surface_tags([volume])
+        bad = next(t for t in walls if gmsh.model.getType(2, t) == "Cylinder")
+        healed = {"done": False}
+        real_generate = gmsh.model.mesh.generate
+        real_heal = gmsh.model.occ.healShapes
+
+        def heal(*args, **kwargs):
+            healed["done"] = True
+            return real_heal(*args, **kwargs)
+
+        def generate(dim=3):
+            visible_only = gmsh.option.getNumber("Mesh.MeshOnlyVisible") == 1
+            bad_visible = gmsh.model.getVisibility(2, bad) == 1
+            if not healed["done"] and (not visible_only or bad_visible):
+                raise Exception("The 1D mesh seems not to be forming a closed loop")
+            real_generate(dim)
+
+        monkeypatch.setattr(gmsh.model.mesh, "generate", generate)
+        monkeypatch.setattr(gmsh.model.occ, "healShapes", heal)
+        assert pipeline._generate_surface_mesh(walls, report, lambda _: None, split=True) is True
+        assert pipeline._generate_surface_mesh(walls, report, lambda _: None, split=True) is False
+    assert any("healed individually" in note for note in report.notes)
