@@ -57,10 +57,17 @@ AXIS_CONVENTION = (
 
 
 class Frame(str, Enum):
-    """Which frame a coordinate is expressed in."""
+    """Which frame a coordinate is expressed in.
+
+    ``CAD`` is the STEP file's own coordinate system, in the file's own
+    units. Only the mesher can use it, because only the mesher knows how the
+    model was rotated and moved into the solver frame; it exists for fin
+    deflection hinges, which are naturally read off the CAD model.
+    """
 
     ROCKET = "rocket"
     SOLVER = "solver"
+    CAD = "cad"
 
 
 def to_rocket(vector: Sequence[float]) -> list[float]:

@@ -14,6 +14,7 @@ from backend.sweep import (
     run_parametric_sweep,
 )
 from core.models import AeroRunRequest, FlowParams, HingeAxis, SolverParams
+from tests.test_aero_solver import FORCES_BREAKDOWN as FIN_BREAKDOWN
 
 SCREEN_HEADER = (
     "|  Inner_Iter|    rms[Rho]|          CL|          CD|        CMy|"
@@ -232,9 +233,13 @@ def test_hinge_torque_curves_are_included(mesh_file, tmp_path):
         tmp_path,
         base=base_request(
             hinge_axes=[
-                HingeAxis(name="fin_a", point=[0.9, 0.05, 0.0], direction=[0, 1, 0])
+                HingeAxis(name="fin_a", point=[0.9, 0.05, 0.0], direction=[0, 1, 0],
+                          marker="WALL_FIN_1")
             ]
         ),
+        # The torque comes from the fin's own forces, so the solver output
+        # carries a per-marker block for it.
+        runner=FakeRunner(lines=screen_rows(40), artifacts={"forces_breakdown.dat": FIN_BREAKDOWN}),
         values=[1.0, 2.0],
     )
     curves = sweep.summary_curves()
@@ -252,9 +257,13 @@ def test_extremes_report_the_servo_sizing_torque(mesh_file, tmp_path):
         tmp_path,
         base=base_request(
             hinge_axes=[
-                HingeAxis(name="fin_a", point=[0.9, 0.05, 0.0], direction=[0, 1, 0])
+                HingeAxis(name="fin_a", point=[0.9, 0.05, 0.0], direction=[0, 1, 0],
+                          marker="WALL_FIN_1")
             ]
         ),
+        # The torque comes from the fin's own forces, so the solver output
+        # carries a per-marker block for it.
+        runner=FakeRunner(lines=screen_rows(40), artifacts={"forces_breakdown.dat": FIN_BREAKDOWN}),
         values=[1.0, 2.0, 3.0],
     )
     extremes = sweep.extremes()

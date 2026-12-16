@@ -5,6 +5,21 @@ forces, the centre of pressure, and the torque a servo must hold against at
 each fin hinge. Those reductions are implemented here, with the geometry done
 explicitly rather than leaning on SU2's own moment output, because the hinge
 axis is an arbitrary line that SU2 knows nothing about.
+
+Conventions
+-----------
+* Frames: see :mod:`core.frames`. Results are reported in the rocket frame
+  (nose along +Z). A positive angle of attack produces a force along rocket
+  +X; a positive sideslip one along rocket +Y.
+* Moments are ``M = sum (r - P) x F`` about the reference point ``P`` (the
+  centre of gravity when given). In the rocket frame M_z is roll, M_y pitch
+  and M_x yaw. A statically stable rocket at positive alpha has M_y < 0
+  (C_m_alpha < 0) and at positive sideslip M_x > 0 (C_n_beta > 0).
+* A hinge torque is integrated from the forces on that fin's OWN surface
+  marker, transferred to the hinge point and projected on the hinge
+  direction (right-hand rule). The whole-rocket force never enters it.
+* Fin deflection: positive is right-handed about the hinge axis pointing out
+  of the body (see :class:`core.models.FinDeflection`).
 """
 
 from __future__ import annotations
@@ -18,17 +33,26 @@ from pathlib import Path
 import numpy as np
 
 from backend.runner import RunOutcome, SolverRunner, SolverTimeoutError
+from backend.mesh_info import read_mesh_info
 from backend.su2_config import (
     INCOMPRESSIBLE_MACH_MAX,
     build_config_for_request,
+    solver_moment_origin,
     solves_incompressible,
+    wall_markers_of_mesh,
     write_config,
 )
 from backend.su2_parser import (
+    AVERAGED_COEFFICIENTS,
     ConvergenceMonitor,
     SU2OutputParser,
+    cp_mean_drift,
+    history_per_marker,
     parse_forces_breakdown,
+    parse_forces_breakdown_per_marker,
+    parse_history_csv,
     relative_residual_drop,
+    window_statistics,
 )
 
 # A solve reported as converged must have run at least this long; below it
@@ -37,10 +61,13 @@ MIN_CONVERGED_ITERATIONS = 100
 
 # Below this Mach number a result carries a warning about its accuracy.
 LOW_MACH_LIMIT = 0.3
-from core.frames import Frame, to_rocket
+from core.frames import Frame, to_rocket, to_solver
 from core.models import (
     RELIABLE_ANGLE_DEG,
     AeroResult,
+    ControlIncrement,
+    FinMarkerInfo,
+    MarkerLoads,
     ConvectiveScheme,
     AeroRunRequest,
     HingeAxis,
@@ -125,6 +152,7 @@ def hinge_torque(
     force: np.ndarray,
     moment_origin: np.ndarray,
     hinge: HingeAxis,
+    marker: str | None = None,
 ) -> HingeTorqueResult:
     """Scalar servo torque about a fin hinge axis.
 
@@ -132,12 +160,17 @@ def hinge_torque(
     hinge direction. Only the component along the axis can drive rotation; the
     perpendicular components are reacted by the bearing.
 
+    The force and moment passed in must be those on the fin's own surface
+    (see :func:`fin_hinge_torque`). Fed the whole rocket's, as this function
+    once was, it returns the moment of the body's drag about the hinge line
+    -- a number with no relation to what the servo holds.
+
     Parameters
     ----------
     moment_about_origin:
-        Aerodynamic moment about ``moment_origin``, N m.
+        Aerodynamic moment of the fin about ``moment_origin``, N m.
     force:
-        Total aerodynamic force, N.
+        Aerodynamic force on the fin, N.
     moment_origin:
         Point the supplied moment refers to.
     hinge:
@@ -166,7 +199,134 @@ def hinge_torque(
         torque_nm=float(np.dot(moment_at_hinge, direction)),
         moment_vector_nm=moment_vector,
         frame=hinge.frame,
+        marker=marker,
     )
+
+
+def _distance_to_ray(point: np.ndarray, start: np.ndarray, direction: np.ndarray) -> float:
+    offset = np.asarray(point, float) - np.asarray(start, float)
+    along = float(np.dot(offset, direction))
+    if along < 0.0:
+        return float(np.linalg.norm(offset))
+    return float(np.linalg.norm(offset - along * direction))
+
+
+def _distance_to_line(point: np.ndarray, line_point: np.ndarray, direction: np.ndarray) -> float:
+    offset = np.asarray(point, float) - np.asarray(line_point, float)
+    direction = np.asarray(direction, float) / np.linalg.norm(direction)
+    return float(np.linalg.norm(offset - np.dot(offset, direction) * direction))
+
+
+def select_fin_marker(
+    hinge: HingeAxis, fin_markers: list[FinMarkerInfo]
+) -> tuple[FinMarkerInfo | None, str]:
+    """The fin marker a hinge axis belongs to, chosen by geometry.
+
+    The fin whose surface centroid lies closest to the hinge line is taken.
+    A radial axis passes through the fin it carries and well clear of the
+    others (a cruciform set puts them 90 degrees away), so the choice is
+    unambiguous in practice; when the two nearest are within 20 % of each
+    other the note says so.
+    """
+    if not fin_markers:
+        return None, ""
+    point = np.asarray(to_rocket(hinge.solver_point()), dtype=float)
+    direction = np.asarray(to_rocket(hinge.solver_direction()), dtype=float)
+    direction = direction / np.linalg.norm(direction)
+    # A radial line through one fin also passes through the fin opposite;
+    # only the half running out of the body counts.
+    radial = np.array([point[0], point[1], 0.0])
+    if float(np.dot(direction, radial)) < 0.0:
+        direction = -direction
+    ranked = sorted(
+        (
+            (_distance_to_ray(np.asarray(info.centroid_rocket_m), point, direction), info)
+            for info in fin_markers
+        ),
+        key=lambda pair: pair[0],
+    )
+    distance, chosen = ranked[0]
+    note = (
+        f"Hinge '{hinge.name}' had no marker; its torque was integrated over "
+        f"{chosen.name} (azimuth {chosen.azimuth_deg:.0f} deg), the fin whose "
+        f"centre lies nearest the axis ({distance * 1000:.1f} mm)."
+    )
+    if len(ranked) > 1 and ranked[1][0] < 1.2 * distance:
+        note += (
+            f" {ranked[1][1].name} is almost as close "
+            f"({ranked[1][0] * 1000:.1f} mm); set the marker explicitly if that "
+            "is the fin meant."
+        )
+    return chosen, note
+
+
+def fin_hinge_torque(
+    hinge: HingeAxis,
+    marker_loads: dict[str, tuple[np.ndarray, np.ndarray]],
+    moment_origin: np.ndarray,
+    fin_markers: list[FinMarkerInfo] | None = None,
+) -> tuple[HingeTorqueResult, list[str]]:
+    """Torque about a hinge from the forces on that fin's surface alone.
+
+    Parameters
+    ----------
+    hinge:
+        The hinge axis. Its ``marker`` names the fin surface; without one the
+        fin is chosen by :func:`select_fin_marker`.
+    marker_loads:
+        Marker name to ``(force, moment about moment_origin)``, solver frame,
+        N and N m -- SU2's per-marker forces breakdown, dimensionalised.
+    moment_origin:
+        The point the per-marker moments refer to (SU2's REF_ORIGIN_MOMENT).
+    fin_markers:
+        Where each fin marker sits, from the mesh description.
+
+    Returns
+    -------
+    tuple
+        The torque, and notes for the result. When no fin surface can be
+        identified the torque is NaN: a whole-rocket number in its place
+        would look plausible and be wrong.
+    """
+    notes: list[str] = []
+    marker = hinge.marker
+    if marker is None:
+        chosen, note = select_fin_marker(hinge, list(fin_markers or []))
+        if chosen is not None:
+            marker = chosen.name
+            notes.append(note)
+    if marker is None or marker not in marker_loads:
+        if marker is None:
+            legacy = [name for name in marker_loads if name.upper() == "WALL_FINS"]
+            reason = (
+                "this mesh has all fins in one marker (WALL_FINS); remesh to "
+                "get one marker per fin"
+                if legacy
+                else "no fin marker could be identified for it (no per-fin "
+                "markers in the mesh, or no forces per marker from the solver)"
+            )
+        else:
+            reason = (
+                f"the solver reported no forces for marker '{marker}' "
+                f"(it reported: {', '.join(sorted(marker_loads)) or 'none'})"
+            )
+        notes.append(
+            f"Hinge '{hinge.name}': torque not computed -- {reason}. It is "
+            "never taken from the whole rocket."
+        )
+        nan = [math.nan, math.nan, math.nan]
+        return (
+            HingeTorqueResult(
+                name=hinge.name,
+                torque_nm=math.nan,
+                moment_vector_nm=nan,
+                frame=hinge.frame,
+                marker=marker,
+            ),
+            notes,
+        )
+    force, moment = marker_loads[marker]
+    return hinge_torque(moment, force, moment_origin, hinge, marker=marker), notes
 
 
 def center_of_pressure(
@@ -298,6 +458,7 @@ def run_aero_case(
     sim_id: str | None = None,
     on_iteration: callable | None = None,
     on_line: callable | None = None,
+    reference_result: AeroResult | None = None,
 ) -> AeroResult:
     """Run one aerodynamic simulation point and reduce the results.
 
@@ -321,6 +482,9 @@ def run_aero_case(
         Called with each parsed :class:`IterationRecord`, for live plotting.
     on_line:
         Called with each raw output line.
+    reference_result:
+        An undeflected run at the same alpha and sideslip. When given, the
+        result carries the control increment against it.
 
     Returns
     -------
@@ -341,6 +505,9 @@ def run_aero_case(
     solver = request.solver
     started = time.perf_counter()
     notes: list[str] = []
+    mesh_info = read_mesh_info(mesh_path)
+    declared = wall_markers_of_mesh(local_mesh)
+    has_symmetry = _mesh_has_symmetry(local_mesh)
 
     def run_stage(
         stage_solver,
@@ -365,6 +532,8 @@ def run_aero_case(
             write_frequency=write_frequency,
             on_line=on_line,
             on_iteration=on_iteration,
+            wall_markers=declared,
+            has_symmetry=has_symmetry,
         )
 
     try:
@@ -455,6 +624,12 @@ def run_aero_case(
         )
 
     coefficients = _collect_coefficients(parser, working_directory)
+    marker_coefficients = _collect_marker_coefficients(working_directory)
+    averaging = _average_history(
+        request, working_directory, coefficients, marker_coefficients,
+        reference_length_m=request.reference.reference_length_m or reference_length_m,
+    )
+    notes.extend(averaging.notes)
     result = _build_result(
         request=request,
         sim_id=sim_id or working_directory.name,
@@ -470,8 +645,26 @@ def run_aero_case(
         ),
         wall_time_s=wall_time,
         stopped_early=stage.outcome.stopped_early,
+        marker_coefficients=marker_coefficients,
+        mesh_info=mesh_info,
+        averaging=averaging,
+        reference_result=reference_result,
     )
-    return result.model_copy(update={"rescued": stage.rescued, "notes": notes})
+    if stage.outcome.stopped_early and stage.monitor.reason:
+        notes.append(f"Stopped as converged: {stage.monitor.reason}.")
+    return result.model_copy(
+        update={"rescued": stage.rescued, "notes": notes + result.notes}
+    )
+
+
+def _mesh_has_symmetry(mesh_path: Path) -> bool:
+    from backend.mesh_pipeline import MARKER_SYMMETRY
+    from backend.su2_mesh import read_su2_header
+
+    try:
+        return MARKER_SYMMETRY in read_su2_header(mesh_path)["markers"]  # type: ignore[operator]
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
 
 
 @dataclass
@@ -506,6 +699,8 @@ def _run_stage(
     write_frequency: int,
     on_line: callable | None,
     on_iteration: callable | None,
+    wall_markers: tuple[str, ...] | None = None,
+    has_symmetry: bool = False,
 ) -> _StageOutcome:
     """Write a config, run it, and parse the stream it produces.
 
@@ -524,14 +719,21 @@ def _run_stage(
         restart_filename=restart_from,
         history_filename=history_filename,
         output_write_frequency=write_frequency,
+        wall_markers=wall_markers,
+        has_symmetry=has_symmetry,
     )
     config_path = write_config(config_text, working_directory / config_name)
 
     parser = SU2OutputParser()
+    length = request.reference.reference_length_m or reference_length_m
     monitor = ConvergenceMonitor(
         residual_threshold=solver.convergence_residual,
         force_window=solver.force_stabilization_window,
         force_tolerance=solver.force_stabilization_tol,
+        mean_window=solver.averaging_window_iterations,
+        cp_of=_screen_cp_function(request, length),
+        cp_tolerance_m=solver.cp_steady_tolerance_m,
+        cp_lag=solver.cp_steady_lag_iterations,
     )
     state = {"diverged": False, "reason": ""}
 
@@ -757,6 +959,169 @@ def _collect_coefficients(
     return coefficients
 
 
+@dataclass
+class _Averaging:
+    """What averaging over the history window produced."""
+
+    window: int = 0
+    amplitudes: dict = None  # type: ignore[assignment]
+    cp_drift_m: float | None = None
+    notes: list = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        self.amplitudes = dict(self.amplitudes or {})
+        self.notes = list(self.notes or [])
+
+
+def _collect_marker_coefficients(working_directory: Path) -> dict[str, dict[str, float]]:
+    """Per-marker coefficients from the breakdown file, if it has them."""
+    path = working_directory / FORCES_BREAKDOWN_FILENAME
+    if not path.is_file():
+        return {}
+    try:
+        return parse_forces_breakdown_per_marker(path)
+    except (OSError, ValueError):  # pragma: no cover - malformed file
+        return {}
+
+
+def _cp_axial_series(
+    columns: dict[str, np.ndarray], origin: np.ndarray, length: float
+) -> np.ndarray:
+    """Solver-frame axial centre of pressure for every history row, metres."""
+    count = len(next(iter(columns.values()))) if columns else 0
+    series = np.full(count, math.nan)
+    needed = ("cfx", "cfy", "cfz", "cmx", "cmy", "cmz")
+    if not all(name in columns for name in needed):
+        return series
+    force = np.column_stack([columns[name] for name in needed[:3]])
+    moment = np.column_stack([columns[name] for name in needed[3:]]) * length
+    for row in range(count):
+        if not (np.all(np.isfinite(force[row])) and np.all(np.isfinite(moment[row]))):
+            continue
+        if math.hypot(force[row, 1], force[row, 2]) < 0.01 * abs(force[row, 0]):
+            continue
+        series[row] = center_of_pressure(force[row], moment[row], origin)[0]
+    return series
+
+
+def _average_history(
+    request: AeroRunRequest,
+    working_directory: Path,
+    coefficients: dict[str, float],
+    marker_coefficients: dict[str, dict[str, float]],
+    reference_length_m: float,
+) -> _Averaging:
+    """Replace last-iteration coefficients by their window averages, in place.
+
+    A blunt body -- a rocket with its nose cut off -- sheds vortices that a
+    steady RANS solve never damps: the forces oscillate for ever and the
+    last iteration is wherever the cycle happened to stop. The average over
+    the last N iterations is the answer, and max - min over the window says
+    how much the number is worth.
+    """
+    window = request.solver.averaging_window_iterations
+    if window <= 0:
+        return _Averaging()
+    path = working_directory / "history.csv"
+    if not path.is_file():
+        return _Averaging(
+            notes=[
+                f"Averaging over {window} iterations was asked for but the solver "
+                "wrote no history.csv; the last iteration is reported."
+            ]
+        )
+    try:
+        history = parse_history_csv(path)
+    except (OSError, ValueError):  # pragma: no cover - malformed file
+        return _Averaging(notes=["history.csv could not be read; not averaged."])
+
+    rows = len(next(iter(history.values()))) if history else 0
+    used = min(window, rows)
+    totals = {name: history[name] for name in AVERAGED_COEFFICIENTS if name in history}
+    means, amplitudes = window_statistics(totals, used)
+    coefficients.update(means)
+
+    for marker, columns in history_per_marker(history, list(marker_coefficients) or _markers_in(history)).items():
+        marker_means, _ = window_statistics(columns, used)
+        marker_coefficients.setdefault(marker, {}).update(marker_means)
+
+    origin = np.asarray(solver_moment_origin(request), dtype=float)
+    cp = _cp_axial_series(totals, origin, reference_length_m)
+    tail = cp[-used:] if used else cp
+    tail = tail[np.isfinite(tail)]
+    if tail.size:
+        amplitudes["cp_z_m"] = float(tail.max() - tail.min())
+    drift = cp_mean_drift(cp, used, request.solver.cp_steady_lag_iterations)
+
+    notes = [
+        f"Forces and moments are averages over the last {used} iterations"
+        + (f" (fewer than the {window} asked for: the run had {rows})" if used < window else "")
+        + "."
+    ]
+    if drift is not None and drift > request.solver.cp_steady_tolerance_m:
+        notes.append(
+            f"The averaged centre of pressure was still moving: {drift * 1000:.1f} mm "
+            f"over the last {request.solver.cp_steady_lag_iterations} iterations "
+            f"(tolerance {request.solver.cp_steady_tolerance_m * 1000:.1f} mm)."
+        )
+    return _Averaging(window=used, amplitudes=amplitudes, cp_drift_m=drift, notes=notes)
+
+
+def _markers_in(history: dict[str, np.ndarray]) -> list[str]:
+    """Marker names appearing in per-surface history columns, as spelled there."""
+    import re as _re
+
+    found = []
+    for column in history:
+        match = _re.match(r"^c[a-z]+\((?P<m>[^)]+)\)$", column)
+        if match and match.group("m") not in found:
+            found.append(match.group("m").upper())
+    return found
+
+
+def _screen_cp_function(request: AeroRunRequest, length: float):
+    """Centre of pressure of one screen row, for the averaged-steadiness test.
+
+    The screen carries lift, drag, side force and the three moments; the
+    body-frame force follows from the attitude.
+    """
+    if request.solver.averaging_window_iterations <= 0:
+        return None
+    origin = np.asarray(solver_moment_origin(request), dtype=float)
+    flow = request.flow
+
+    def cp_of(record) -> float:
+        force = _body_forces_from_wind_axes(
+            record.get("cd"), record.get("cl"), record.get("cs", 0.0), flow
+        )
+        moment = np.array(
+            [record.get("cmx", 0.0), record.get("cmy", 0.0), record.get("cmz", 0.0)]
+        ) * length
+        if not (np.all(np.isfinite(force)) and np.all(np.isfinite(moment))):
+            return math.nan
+        if math.hypot(force[1], force[2]) < 0.01 * abs(force[0]):
+            return math.nan
+        return float(center_of_pressure(force, moment, origin)[0])
+
+    return cp_of
+
+
+def _marker_loads(
+    marker_coefficients: dict[str, dict[str, float]],
+    q: float,
+    area: float,
+    length: float,
+) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """Dimensional (force, moment) per marker, solver frame."""
+    loads = {}
+    for marker, values in marker_coefficients.items():
+        if not all(name in values for name in ("cfx", "cfy", "cfz")):
+            continue
+        set_ = dimensionalise(values, q, area, length)
+        loads[marker] = (set_.force, set_.moment)
+    return loads
+
+
 def _build_result(
     request: AeroRunRequest,
     sim_id: str,
@@ -768,12 +1133,19 @@ def _build_result(
     reference_length_m: float,
     wall_time_s: float,
     stopped_early: bool,
+    marker_coefficients: dict[str, dict[str, float]] | None = None,
+    mesh_info: dict | None = None,
+    averaging: _Averaging | None = None,
+    reference_result: AeroResult | None = None,
 ) -> AeroResult:
     """Assemble the final result from parsed coefficients."""
     flow = request.flow
     state = flow.atmosphere()
     speed = flow.speed_ms()
     q = dynamic_pressure(state.density_kg_m3, speed)
+    mesh_info = mesh_info or {"fin_markers": [], "fin_deflections_deg": {}}
+    averaging = averaging or _Averaging()
+    notes: list[str] = []
 
     forces = dimensionalise(
         coefficients, q, reference_area_m2, reference_length_m
@@ -787,22 +1159,76 @@ def _build_result(
         )
 
     moment_origin = _resolve_moment_origin(request)
-    torques = [
-        hinge_torque(forces.moment, forces.force, moment_origin, hinge)
-        for hinge in request.hinge_axes
+    fin_markers: list[FinMarkerInfo] = list(mesh_info.get("fin_markers") or [])
+    loads = _marker_loads(
+        marker_coefficients or {}, q, reference_area_m2, reference_length_m
+    )
+    torques = []
+    for hinge in request.hinge_axes:
+        torque, hinge_notes = fin_hinge_torque(hinge, loads, moment_origin, fin_markers)
+        torques.append(torque)
+        notes.extend(hinge_notes)
+
+    # Moments about the centre of gravity when there is one: that is the
+    # point a flight simulator and a stability margin both need.
+    cg = request.reference.cg_rocket_m
+    reference_point = (
+        np.asarray(to_solver(cg), dtype=float) if cg is not None else moment_origin
+    )
+    moment_at_reference = transfer_moment(
+        forces.moment, forces.force, moment_origin, reference_point
+    )
+    moment_rocket = np.asarray(to_rocket(moment_at_reference), dtype=float)
+    force_rocket = np.asarray(to_rocket(forces.force), dtype=float)
+    q_s = q * reference_area_m2
+    q_s_l = q_s * reference_length_m
+
+    azimuths = {info.name: info.azimuth_deg for info in fin_markers}
+    per_marker = [
+        MarkerLoads(
+            marker=name,
+            force_rocket_n=to_rocket(force),
+            moment_rocket_nm=to_rocket(
+                transfer_moment(moment, force, moment_origin, reference_point)
+            ),
+            azimuth_deg=azimuths.get(name),
+        )
+        for name, (force, moment) in loads.items()
     ]
+
+    deflections = {
+        str(name): float(angle)
+        for name, angle in (mesh_info.get("fin_deflections_deg") or {}).items()
+    }
+    deflected = any(abs(angle) > 1.0e-9 for angle in deflections.values())
 
     cop = center_of_pressure(forces.force, forces.moment, moment_origin)
     # At zero incidence the transverse force is numerical noise -- a few
     # newtons against hundreds of drag from an unstructured mesh that is not
     # perfectly symmetric -- and M / N divides one noise by another. A sweep
     # reported the centre of pressure 5.9 m ahead of the nose that way. Said
-    # plainly instead: undefined, as it physically is.
-    if _transverse_force_is_noise(forces.force, flow):
+    # plainly instead: undefined, as it physically is. With fins deflected
+    # the transverse force is real -- it is the control force -- and the
+    # centre of pressure is computed, unless the deflection is a pure roll
+    # command that turns the rocket without pushing it sideways.
+    if _transverse_force_is_noise(forces.force, flow, deflected):
         cop = np.array([math.nan if index == 0 else 0.0 for index in range(3)])
+        if deflected:
+            notes.append(
+                "The fin deflection produces a roll moment "
+                f"({moment_rocket[2]:.4g} N m) but no net side force: a pure roll "
+                "command has no centre of pressure. Read the moment."
+            )
+    cop_rocket = to_rocket(cop)
+
+    static_margin = None
+    if cg is not None and math.isfinite(cop_rocket[2]):
+        diameter = math.sqrt(4.0 * reference_area_m2 / math.pi)
+        static_margin = (float(cg[2]) - float(cop_rocket[2])) / diameter
+
     residual = parser.final_value("rms_rho")
 
-    return AeroResult(
+    result = AeroResult(
         sim_id=sim_id,
         mesh_id=mesh_path.stem,
         mach=flow.mach(),
@@ -823,9 +1249,23 @@ def _build_result(
         cs=coefficients.get("cs", 0.0),
         cm_pitch=coefficients.get("cmy", 0.0),
         center_of_pressure=[float(v) for v in cop],
-        force_rocket_n=to_rocket(forces.force),
-        center_of_pressure_rocket=to_rocket(cop),
+        force_rocket_n=[float(v) for v in force_rocket],
+        center_of_pressure_rocket=cop_rocket,
         hinge_torques=torques,
+        moment_reference_rocket_m=to_rocket(reference_point),
+        moment_rocket_nm=[float(v) for v in moment_rocket],
+        cl_roll=_ratio(moment_rocket[2], q_s_l),
+        cm_pitch_rocket=_ratio(moment_rocket[1], q_s_l),
+        cn_yaw=_ratio(moment_rocket[0], q_s_l),
+        cn_normal=_ratio(force_rocket[0], q_s),
+        cy_side=_ratio(force_rocket[1], q_s),
+        cg_rocket_m=list(cg) if cg is not None else None,
+        static_margin_cal=static_margin,
+        per_marker=per_marker,
+        fin_deflections_deg=deflections,
+        averaged_iterations=averaging.window,
+        oscillation_amplitude=averaging.amplitudes,
+        cp_mean_drift_m=averaging.cp_drift_m,
         iterations=parser.records[-1].iteration if parser.records else 0,
         final_residual_rho=residual,
         converged=bool(
@@ -840,6 +1280,63 @@ def _build_result(
             )
         ),
         wall_time_s=wall_time_s,
+        notes=notes,
+    )
+    if reference_result is not None:
+        increment = control_increment(result, reference_result)
+        if increment is not None:
+            result = result.model_copy(update={"control_increment": increment})
+    return result
+
+
+def _ratio(value: float, scale: float) -> float:
+    return float(value) / scale if scale else math.nan
+
+
+def control_increment(
+    result: AeroResult, reference: AeroResult
+) -> ControlIncrement | None:
+    """What a fin deflection adds, against the same attitude undeflected.
+
+    Both runs must share the flow attitude and the moment reference point;
+    the difference of two runs on different points would mix a moment
+    transfer into the control moment. Returns None when they do not match.
+    """
+    same_attitude = (
+        abs(result.aoa_deg - reference.aoa_deg) < 1.0e-6
+        and abs(result.sideslip_deg - reference.sideslip_deg) < 1.0e-6
+    )
+    same_point = np.allclose(
+        result.moment_reference_rocket_m, reference.moment_reference_rocket_m, atol=1e-9
+    )
+    if not (same_attitude and same_point):
+        return None
+    force = np.asarray(result.force_rocket_n) - np.asarray(reference.force_rocket_n)
+    moment = np.asarray(result.moment_rocket_nm) - np.asarray(reference.moment_rocket_nm)
+    q_s = result.dynamic_pressure_pa * result.reference_area_m2
+    q_s_l = q_s * result.reference_length_m
+
+    # Where on the rocket axis the control force acts: for a force applied
+    # at (0, 0, z), M = (z - z_ref) e_z x F, so M_y = dz F_x, M_x = -dz F_y.
+    point = [0.0, 0.0, math.nan]
+    transverse = math.hypot(force[0], force[1])
+    roll = abs(moment[2])
+    if transverse > 0.0 and transverse * result.reference_length_m > 0.05 * roll:
+        if abs(force[0]) >= abs(force[1]):
+            dz = moment[1] / force[0]
+        else:
+            dz = -moment[0] / force[1]
+        point = [0.0, 0.0, float(result.moment_reference_rocket_m[2] + dz)]
+    return ControlIncrement(
+        reference_sim_id=reference.sim_id,
+        delta_force_rocket_n=[float(v) for v in force],
+        delta_moment_rocket_nm=[float(v) for v in moment],
+        delta_cn=_ratio(force[0], q_s),
+        delta_cy=_ratio(force[1], q_s),
+        delta_cl_roll=_ratio(moment[2], q_s_l),
+        delta_cm_pitch=_ratio(moment[1], q_s_l),
+        delta_cn_yaw=_ratio(moment[0], q_s_l),
+        point_of_action_rocket_m=point,
     )
 
 
@@ -853,22 +1350,33 @@ def reached_iteration_limit(parser: SU2OutputParser, limit: int) -> bool:
 TRANSVERSE_NOISE_FRACTION = 0.05
 
 
-def _transverse_force_is_noise(force: np.ndarray, flow) -> bool:
-    """True when the centre of pressure cannot mean anything."""
-    if abs(flow.aoa_deg) < 1.0e-9 and abs(flow.sideslip_deg) < 1.0e-9:
+# With fins deflected the side force is a control force and is believed far
+# lower down; below this fraction of the axial force it is a pure roll
+# command (or nothing).
+DEFLECTED_NOISE_FRACTION = 0.01
+
+
+def _transverse_force_is_noise(force: np.ndarray, flow, deflected: bool = False) -> bool:
+    """True when the centre of pressure cannot mean anything.
+
+    Undeflected at zero alpha and sideslip there is no side force but noise,
+    so the answer is always yes. With fins deflected a side force at zero
+    incidence is real -- it is what the control surfaces are for -- and only
+    one too small to tell from the axial force's noise (a pure roll command)
+    leaves the centre of pressure undefined.
+    """
+    zero_incidence = abs(flow.aoa_deg) < 1.0e-9 and abs(flow.sideslip_deg) < 1.0e-9
+    if zero_incidence and not deflected:
         return True
     axial = abs(float(force[0]))
     normal = math.hypot(float(force[1]), float(force[2]))
-    return normal < TRANSVERSE_NOISE_FRACTION * axial
+    fraction = DEFLECTED_NOISE_FRACTION if deflected else TRANSVERSE_NOISE_FRACTION
+    return normal < fraction * axial
 
 
 def _resolve_moment_origin(request: AeroRunRequest) -> np.ndarray:
     """The point SU2 referenced its moments to, mirroring the config writer."""
-    if request.reference.moment_origin is not None:
-        return np.array(request.reference.moment_origin, dtype=float)
-    if request.hinge_axes:
-        return np.array(request.hinge_axes[0].solver_point(), dtype=float)
-    return np.zeros(3)
+    return np.array(solver_moment_origin(request), dtype=float)
 
 
 def _body_forces_from_wind_axes(

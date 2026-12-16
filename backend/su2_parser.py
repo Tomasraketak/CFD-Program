@@ -21,6 +21,7 @@ import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable, Sequence
 
 import numpy as np
 
@@ -325,11 +326,25 @@ class ConvergenceMonitor:
         force_window: int = 250,
         force_tolerance: float = 1.0e-4,
         minimum_iterations: int = 100,
+        mean_window: int = 0,
+        cp_of: Callable[["IterationRecord"], float] | None = None,
+        cp_tolerance_m: float = 0.001,
+        cp_lag: int = 200,
+        mean_force_tolerance: float = 1.0e-3,
     ) -> None:
         self.residual_threshold = residual_threshold
         self.force_window = force_window
         self.force_tolerance = force_tolerance
         self.minimum_iterations = minimum_iterations
+        # Averaged-force steadiness, for a solution that never stops
+        # oscillating (a blunt, cut-off nose): the window mean must settle,
+        # and with it the averaged centre of pressure.
+        self.mean_window = int(mean_window)
+        self.cp_of = cp_of
+        self.cp_tolerance_m = cp_tolerance_m
+        self.cp_lag = int(cp_lag)
+        self.mean_force_tolerance = mean_force_tolerance
+        self._cp_cache: list[float] = []
         self.reason: str | None = None
 
     def should_stop(self, parser: SU2OutputParser) -> bool:
@@ -347,7 +362,56 @@ class ConvergenceMonitor:
 
         if self.forces_are_steady(parser):
             return True
+        if self.mean_window and self.averaged_forces_are_steady(parser):
+            return True
         return False
+
+    def _cp_history(self, parser: SU2OutputParser) -> np.ndarray:
+        """Centre-of-pressure position per iteration, computed once each."""
+        if self.cp_of is None:
+            return np.full(len(parser.records), math.nan)
+        for record in parser.records[len(self._cp_cache):]:
+            try:
+                value = float(self.cp_of(record))
+            except Exception:  # noqa: BLE001 - an undefined point is NaN
+                value = math.nan
+            self._cp_cache.append(value)
+        return np.asarray(self._cp_cache[: len(parser.records)], dtype=float)
+
+    def averaged_forces_are_steady(self, parser: SU2OutputParser) -> bool:
+        """True once the window-averaged C_d and centre of pressure settle.
+
+        Compares the mean over the last ``mean_window`` iterations with the
+        mean over the window ending ``cp_lag`` iterations earlier. An
+        oscillating solution never passes the standard-deviation test above,
+        but its average does stop moving, and the average is the answer.
+        """
+        window, lag = self.mean_window, self.cp_lag
+        cd = parser.history("cd")
+        if cd.size < window + lag or window < 2:
+            return False
+        recent = cd[-window:]
+        earlier = cd[-window - lag : -lag]
+        mean_now = float(np.nanmean(recent))
+        mean_then = float(np.nanmean(earlier))
+        if not (math.isfinite(mean_now) and math.isfinite(mean_then)) or abs(mean_now) < 1e-12:
+            return False
+        force_change = abs(mean_now - mean_then) / abs(mean_now)
+        if force_change > self.mean_force_tolerance:
+            return False
+        drift = cp_mean_drift(self._cp_history(parser), window, lag)
+        if drift is not None and drift > self.cp_tolerance_m:
+            return False
+        detail = (
+            f", averaged centre of pressure moved {drift * 1000:.2f} mm"
+            if drift is not None
+            else ""
+        )
+        self.reason = (
+            f"{window}-iteration average of the drag coefficient changed "
+            f"{force_change:.1e} over {lag} iterations{detail}"
+        )
+        return True
 
     def forces_are_steady(self, parser: SU2OutputParser) -> bool:  # noqa: D401
         """True when C_d has been stable across the trailing window."""
@@ -451,6 +515,142 @@ def parse_forces_breakdown(path: Path | str) -> dict[str, float]:
             # follow and must not overwrite it.
             coefficients[canonical] = value
     return coefficients
+
+
+# Per-surface lines carry the surface's share of the total in brackets:
+#   Total CL (  21.123%):    0.052815 | Pressure (...)
+# and come after a "Surface name: WALL_FIN_1" header.
+_BREAKDOWN_ANY = re.compile(
+    r"^\s*Total\s+(?P<name>C[A-Za-z_]+)\s*(?:\([^)]*\))?\s*:\s*(?P<value>[-+0-9.eEdD]+)"
+)
+_SURFACE_NAME = re.compile(r"^\s*Surface\s+name\s*:\s*(?P<name>\S+)")
+
+
+def parse_forces_breakdown_per_marker(path: Path | str) -> dict[str, dict[str, float]]:
+    """Forces and moments on each monitored marker from ``forces_breakdown.dat``.
+
+    SU2 writes one block per entry of MARKER_MONITORING after the whole-body
+    totals, each headed ``Surface name: <marker>``. Each block carries the
+    marker's own force coefficients (CFx, CFy, CFz) and moment coefficients
+    (CMx, CMy, CMz) about the configured REF_ORIGIN_MOMENT, in the solver
+    frame, normalised by the same q, REF_AREA and REF_LENGTH as the totals.
+    That is everything a hinge torque needs: the fin's own force and its own
+    moment about a known point, integrated by SU2 with exactly the
+    quadrature of the totals (pressure plus wall-function shear).
+
+    Why this and not integrating ``surface_flow.csv`` / ``.vtu`` ourselves:
+    the CSV carries point values without the triangles that join them, so a
+    surface integral needs the mesh connectivity read back and matched node
+    by node; the VTU needs a VTK reader in the loop; and with wall functions
+    the wall shear SU2 integrates is the modelled one, which a re-integration
+    of the output fields only approximates. The per-marker breakdown is
+    SU2's own integral, consistent with the totals to the last digit, and
+    costs one text file. Its one limit -- a single moment origin -- is no
+    limit at all, since moving a moment to the hinge is exact.
+
+    Returns
+    -------
+    dict
+        Marker name to canonical coefficients (``cfx``, ``cmy``, ...). The
+        whole-body totals are not included; see :func:`parse_forces_breakdown`.
+    """
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f"no forces breakdown at {path}")
+
+    markers: dict[str, dict[str, float]] = {}
+    current: dict[str, float] | None = None
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        surface = _SURFACE_NAME.match(line)
+        if surface:
+            current = markers.setdefault(surface.group("name").strip(), {})
+            continue
+        if current is None:
+            continue
+        match = _BREAKDOWN_ANY.match(line)
+        if not match:
+            continue
+        canonical = _BREAKDOWN_ALIASES.get(match.group("name"))
+        if canonical is None:
+            continue
+        value = _to_float(match.group("value"))
+        if value is not None and canonical not in current:
+            current[canonical] = value
+    return {name: values for name, values in markers.items() if values}
+
+
+# Coefficients the averaging and the per-marker history read.
+AVERAGED_COEFFICIENTS = ("cd", "cl", "cs", "cfx", "cfy", "cfz", "cmx", "cmy", "cmz")
+
+
+# Lower-cased per-surface history prefixes onto canonical coefficient names.
+_HISTORY_SURFACE_COEFFICIENTS = {
+    "cd": "cd", "cl": "cl", "csf": "cs", "cside": "cs",
+    "cfx": "cfx", "cfy": "cfy", "cfz": "cfz",
+    "cmx": "cmx", "cmy": "cmy", "cmz": "cmz",
+}
+
+
+def history_per_marker(
+    history: dict[str, np.ndarray], markers: Sequence[str]
+) -> dict[str, dict[str, np.ndarray]]:
+    """Per-surface coefficient columns of ``history.csv``, by marker.
+
+    With ``AERO_COEFF_SURF`` in HISTORY_OUTPUT, SU2 adds one column per
+    coefficient and monitored marker, spelled ``CFx(WALL_FIN_1)`` -- or
+    ``CFx_WALL_FIN_1`` in some releases. Column names arrive lower-cased
+    from :func:`parse_history_csv`, so markers are matched without case.
+    """
+    found: dict[str, dict[str, np.ndarray]] = {}
+    lowered = {marker.lower(): marker for marker in markers}
+    pattern = re.compile(r"^(?P<coef>c[a-z]+)(?:\((?P<a>[^)]+)\)|[_:](?P<b>.+))$")
+    for column, values in history.items():
+        match = pattern.match(column)
+        if not match:
+            continue
+        marker = lowered.get((match.group("a") or match.group("b") or "").strip().lower())
+        coefficient = _HISTORY_SURFACE_COEFFICIENTS.get(match.group("coef"))
+        if marker is None or coefficient is None:
+            continue
+        found.setdefault(marker, {})[coefficient] = values
+    return found
+
+
+def window_statistics(
+    columns: dict[str, np.ndarray], window: int
+) -> tuple[dict[str, float], dict[str, float]]:
+    """Mean and amplitude (max - min) of each column over its last ``window`` rows.
+
+    Non-finite rows are skipped. Columns with no finite value in the window
+    are left out of both dictionaries.
+    """
+    means: dict[str, float] = {}
+    amplitudes: dict[str, float] = {}
+    for name, values in columns.items():
+        tail = np.asarray(values, dtype=float)[-max(1, int(window)):]
+        tail = tail[np.isfinite(tail)]
+        if not tail.size:
+            continue
+        means[name] = float(tail.mean())
+        amplitudes[name] = float(tail.max() - tail.min())
+    return means, amplitudes
+
+
+def cp_mean_drift(cp: np.ndarray, window: int, lag: int) -> float | None:
+    """How far the window-averaged centre of pressure moved over ``lag`` rows.
+
+    None when the history is too short or the centre of pressure is undefined
+    (zero incidence) in either window.
+    """
+    cp = np.asarray(cp, dtype=float)
+    if window < 1 or cp.size < window + lag:
+        return None
+    recent = cp[-window:]
+    earlier = cp[-window - lag : cp.size - lag]
+    recent, earlier = recent[np.isfinite(recent)], earlier[np.isfinite(earlier)]
+    if recent.size < max(2, window // 2) or earlier.size < max(2, window // 2):
+        return None
+    return float(abs(recent.mean() - earlier.mean()))
 
 
 def parse_history_csv(path: Path | str) -> dict[str, np.ndarray]:

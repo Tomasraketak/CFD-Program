@@ -199,6 +199,40 @@ class GeometryParams(StrictModel):
             "0.001 for models authored in millimetres."
         ),
     )
+    fin_deflections: list["FinDeflection"] = Field(
+        default_factory=list,
+        description=(
+            "All-moving fins to turn before meshing. Each fin must be its own "
+            "solid in the STEP file; it is rotated about its hinge, then every "
+            "solid is fused into one watertight body (a fin root reaching "
+            "into the tube is fine). Positive angle = right-handed about the "
+            "hinge axis pointing out of the body."
+        ),
+    )
+    fuse_solids: bool = Field(
+        default=True,
+        description=(
+            "Fuse a STEP file holding several solids -- a body and separate "
+            "fins, as Fusion 360 exports them -- into one body before "
+            "meshing. Off keeps the solids as imported."
+        ),
+    )
+    fin_points: list[Vector3] = Field(
+        default_factory=list,
+        description=(
+            "Optional points [x, y, z] in the rocket frame (metres, nose along "
+            "+Z, origin at the nose tip), one on or near each fin. When given, "
+            "only the protruding parts nearest these points are fins; legs, "
+            "rail buttons and other appendages stay with the body. When "
+            "empty, fins are recognised by shape: thin flat plates in a plane "
+            "containing the rocket axis."
+        ),
+    )
+
+    @property
+    def has_deflected_fins(self) -> bool:
+        """True when any fin is meshed at a non-zero angle."""
+        return any(abs(item.angle_deg) > 1.0e-9 for item in self.fin_deflections)
 
     @field_validator("nose_vector")
     @classmethod
@@ -572,8 +606,10 @@ class HingeAxis(StrictModel):
     marker: str | None = Field(
         default=None,
         description=(
-            "Optional mesh marker name restricting the torque integration to a "
-            "single fin surface, e.g. 'WALL_FINS'. Null integrates all walls."
+            "Mesh marker of the fin this hinge carries, e.g. 'WALL_FIN_2'. "
+            "The torque is integrated from the forces on that surface ONLY, "
+            "never from the whole rocket. Null picks the fin marker the axis "
+            "passes closest to and says which in the result notes."
         ),
     )
 
@@ -586,14 +622,24 @@ class HingeAxis(StrictModel):
         """The normalised hinge axis direction, in the hinge's own frame."""
         return normalize_vector(self.direction)
 
+    def _require_physical_frame(self) -> None:
+        if self.frame is Frame.CAD:
+            raise ValueError(
+                f"hinge '{self.name}' is in CAD coordinates; only the mesher, "
+                "which knows how the model was aligned, can use it. Give "
+                "torque hinges in the 'rocket' frame."
+            )
+
     def solver_point(self) -> list[float]:
         """The hinge point in the solver frame, whatever frame it was given in."""
+        self._require_physical_frame()
         if self.frame is Frame.ROCKET:
             return to_solver(self.point)
         return [float(v) for v in self.point]
 
     def solver_direction(self) -> list[float]:
         """The unit hinge direction in the solver frame."""
+        self._require_physical_frame()
         if self.frame is Frame.ROCKET:
             return to_solver(self.unit_direction())
         return list(self.unit_direction())
@@ -602,6 +648,9 @@ class HingeAxis(StrictModel):
         """The same hinge expressed in another frame."""
         if frame is self.frame:
             return self
+        self._require_physical_frame()
+        if frame is Frame.CAD:
+            raise ValueError("a hinge cannot be converted into CAD coordinates")
         if frame is Frame.SOLVER:
             point, direction = self.solver_point(), self.solver_direction()
         else:
@@ -614,6 +663,83 @@ class HingeAxis(StrictModel):
             marker=self.marker,
             frame=frame,
         )
+
+
+# Largest fin deflection the mesher accepts. Beyond it an all-moving fin is
+# a stalled plate and the root boolean starts cutting the body tube apart.
+FIN_DEFLECTION_LIMIT_DEG = 45.0
+
+
+class FinDeflection(StrictModel):
+    """One all-moving fin, turned about its own hinge before meshing.
+
+    Sign convention: a positive ``angle_deg`` turns the fin right-handed
+    (counter-clockwise when looking from the tip towards the body) about the
+    hinge axis pointing OUT of the body. A direction given pointing inwards
+    is flipped outwards first, so the sign never depends on how the axis was
+    typed. For a fin at azimuth phi (rocket frame, from +X towards +Y), a
+    positive deflection tilts the leading edge towards (sin phi, -cos phi, 0)
+    and the fin's force follows: the fin on +Y pushes the rocket towards +X,
+    the fin on +X towards -Y, and all four positive together roll the
+    rocket clockwise seen from the nose (negative roll moment M_z).
+    """
+
+    hinge: HingeAxis = Field(
+        description=(
+            "The fin's rotation axis: a point on it and its direction. "
+            "frame 'rocket' (metres, nose along +Z, origin at the nose tip), "
+            "'solver', or 'cad' (the STEP file's own coordinates and units). "
+            "Radial for a cruciform fin set."
+        )
+    )
+    angle_deg: float = Field(
+        default=0.0,
+        ge=-FIN_DEFLECTION_LIMIT_DEG,
+        le=FIN_DEFLECTION_LIMIT_DEG,
+        description=(
+            "Deflection in degrees, right-handed about the hinge axis pointing "
+            "out of the body. 0 leaves the fin as drawn."
+        ),
+    )
+    solid_index: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "Which solid in the STEP file is this fin, counted from 0 in the "
+            "order the file lists them. Null picks the solid (other than the "
+            "largest one, the body) whose centre lies closest to the hinge "
+            "axis."
+        ),
+    )
+
+    @property
+    def name(self) -> str:
+        """The fin's label: its hinge's."""
+        return self.hinge.name
+
+
+GeometryParams.model_rebuild()
+
+
+class FinMarkerInfo(StrictModel):
+    """One fin's own wall marker in a mesh, and where that fin is."""
+
+    name: str = Field(description="Marker name, e.g. 'WALL_FIN_1'.")
+    azimuth_deg: float = Field(
+        description=(
+            "Azimuth of the fin about the rocket axis, rocket frame, from +X "
+            "counter-clockwise seen from the nose (towards +Y), 0-360."
+        )
+    )
+    centroid_rocket_m: Vector3 = Field(
+        description="Area centroid of the fin surface in the rocket frame, m."
+    )
+    area_m2: float = Field(default=0.0, description="Wetted area of the fin, m^2.")
+    triangle_count: int = Field(default=0)
+    deflection_deg: float = Field(
+        default=0.0,
+        description="Deflection the fin was meshed at, when it was deflected.",
+    )
 
 
 # --------------------------------------------------------------------------
@@ -892,6 +1018,37 @@ class SolverParams(StrictModel):
         le=100.0,
         description="Starting CFL for the first-order rescue stage.",
     )
+    averaging_window_iterations: int = Field(
+        default=0,
+        ge=0,
+        le=50_000,
+        description=(
+            "Average forces and moments over the last N iterations of "
+            "history.csv instead of taking the last one, and report the "
+            "oscillation amplitude (max - min in the window). For blunt "
+            "bodies -- a cut-off nose -- whose RANS solution keeps "
+            "oscillating. Also lets a run stop once the averaged centre of "
+            "pressure has settled. 0 disables averaging."
+        ),
+    )
+    cp_steady_tolerance_m: float = Field(
+        default=0.001,
+        gt=0.0,
+        description=(
+            "With averaging on: the averaged centre of pressure counts as "
+            "settled once it moves less than this (metres) over "
+            "'cp_steady_lag_iterations'."
+        ),
+    )
+    cp_steady_lag_iterations: int = Field(
+        default=200,
+        ge=10,
+        le=20_000,
+        description=(
+            "With averaging on: how many iterations apart the two averaged "
+            "centre-of-pressure positions compared for steadiness are."
+        ),
+    )
 
 
 class ReferenceValues(StrictModel):
@@ -918,6 +1075,16 @@ class ReferenceValues(StrictModel):
         description=(
             "Moment reference origin [x, y, z] in wind-tunnel coordinates. "
             "When null the aligned reference origin (nose tip) is used."
+        ),
+    )
+    cg_rocket_m: Vector3 | None = Field(
+        default=None,
+        description=(
+            "Centre of gravity [x, y, z] in the ROCKET frame, metres: nose "
+            "along +Z, origin at the nose tip, so a CG 0.6 m behind the nose "
+            "is [0, 0, -0.6]. Moments, the roll/pitch/yaw coefficients and "
+            "the static margin are taken about it. Also becomes the solver's "
+            "moment origin unless 'moment_origin' is set."
         ),
     )
 
@@ -955,6 +1122,16 @@ class AeroRunRequest(StrictModel):
         description="Fin hinge axes to evaluate servo torque about.",
     )
 
+    @model_validator(mode="after")
+    def _hinges_in_a_physical_frame(self) -> "AeroRunRequest":
+        for hinge in self.hinge_axes:
+            if hinge.frame is Frame.CAD:
+                raise ValueError(
+                    f"hinge '{hinge.name}' is in CAD coordinates; torque hinges "
+                    "must be given in the 'rocket' (or 'solver') frame"
+                )
+        return self
+
 
 class ThermalRunRequest(StrictModel):
     """A single conjugate-heat-transfer simulation point."""
@@ -986,6 +1163,53 @@ class HingeTorqueResult(StrictModel):
     frame: Frame = Field(
         default=Frame.SOLVER,
         description="Frame of 'moment_vector_nm': the hinge's own.",
+    )
+    marker: str | None = Field(
+        default=None,
+        description=(
+            "The fin marker whose surface forces the torque was integrated "
+            "from. Null when no fin surface could be identified, in which case "
+            "the torque is NaN rather than a whole-rocket number."
+        ),
+    )
+
+
+class MarkerLoads(StrictModel):
+    """Force and moment on one wall marker (the body, or one fin)."""
+
+    marker: str = Field(description="Mesh marker name.")
+    force_rocket_n: Vector3 = Field(
+        description="Force on this surface alone, rocket frame, N."
+    )
+    moment_rocket_nm: Vector3 = Field(
+        description=(
+            "Moment of this surface's force about the result's moment "
+            "reference point (moment_reference_rocket_m), rocket frame, N m."
+        )
+    )
+    azimuth_deg: float | None = Field(
+        default=None, description="For a fin marker, its azimuth (see FinMarkerInfo)."
+    )
+
+
+class ControlIncrement(StrictModel):
+    """What the fin deflection adds, against the same alpha with fins at zero."""
+
+    reference_sim_id: str = Field(description="The undeflected run compared with.")
+    delta_force_rocket_n: Vector3 = Field(description="Force difference, rocket frame, N.")
+    delta_moment_rocket_nm: Vector3 = Field(
+        description="Moment difference about the moment reference point, N m."
+    )
+    delta_cn: float = Field(description="Normal-force coefficient increment (rocket X).")
+    delta_cy: float = Field(description="Side-force coefficient increment (rocket Y).")
+    delta_cl_roll: float = Field(description="Roll-moment coefficient increment.")
+    delta_cm_pitch: float = Field(description="Pitch-moment coefficient increment.")
+    delta_cn_yaw: float = Field(description="Yaw-moment coefficient increment.")
+    point_of_action_rocket_m: Vector3 = Field(
+        description=(
+            "Where on the rocket axis the control force acts, rocket frame. "
+            "NaN for a pure roll command, which has a moment but no force."
+        )
     )
 
 
@@ -1031,6 +1255,96 @@ class AeroResult(StrictModel):
         )
     )
     hinge_torques: list[HingeTorqueResult] = Field(default_factory=list)
+    moment_reference_rocket_m: Vector3 = Field(
+        default=[0.0, 0.0, 0.0],
+        description=(
+            "Point the moments below are taken about, rocket frame: the "
+            "centre of gravity when one was given, else the solver's moment "
+            "origin (the nose tip unless set)."
+        ),
+    )
+    moment_rocket_nm: Vector3 = Field(
+        default=[0.0, 0.0, 0.0],
+        description=(
+            "Total aerodynamic moment [M_x, M_y, M_z] in the rocket frame about "
+            "moment_reference_rocket_m, N m. M_z is roll about the rocket axis, "
+            "M_y pitch (negative at positive alpha on a stable rocket), M_x yaw."
+        ),
+    )
+    cl_roll: float = Field(
+        default=0.0,
+        description="Roll-moment coefficient M_z / (q S L_ref), about the rocket axis.",
+    )
+    cm_pitch_rocket: float = Field(
+        default=0.0,
+        description=(
+            "Pitch-moment coefficient M_y / (q S L_ref) about the moment "
+            "reference point; negative at positive alpha means statically stable."
+        ),
+    )
+    cn_yaw: float = Field(
+        default=0.0,
+        description=(
+            "Yaw-moment coefficient M_x / (q S L_ref) about the moment "
+            "reference point; positive at positive sideslip means stable."
+        ),
+    )
+    cn_normal: float = Field(
+        default=0.0,
+        description="Normal-force coefficient F_x(rocket) / (q S): pitch plane.",
+    )
+    cy_side: float = Field(
+        default=0.0,
+        description="Side-force coefficient F_y(rocket) / (q S): yaw plane.",
+    )
+    cg_rocket_m: Vector3 | None = Field(
+        default=None, description="The centre of gravity used, when one was given."
+    )
+    static_margin_cal: float | None = Field(
+        default=None,
+        description=(
+            "Static margin in calibres: (z_cg - z_cp) / D in the rocket frame, "
+            "i.e. how far the centre of pressure lies BEHIND the centre of "
+            "gravity, in body diameters. Positive is stable. Null without a "
+            "centre of gravity or a defined centre of pressure."
+        ),
+    )
+    per_marker: list[MarkerLoads] = Field(
+        default_factory=list,
+        description="Force and moment on the body and on each fin separately.",
+    )
+    fin_deflections_deg: dict[str, float] = Field(
+        default_factory=dict,
+        description="Deflection of each fin marker in the mesh this ran on.",
+    )
+    control_increment: ControlIncrement | None = Field(
+        default=None,
+        description=(
+            "Difference against an undeflected run at the same alpha and "
+            "sideslip, when one was available."
+        ),
+    )
+    averaged_iterations: int = Field(
+        default=0,
+        description=(
+            "How many final iterations the forces were averaged over (0: the "
+            "last iteration was taken)."
+        ),
+    )
+    oscillation_amplitude: dict[str, float] = Field(
+        default_factory=dict,
+        description=(
+            "Max - min of each coefficient over the averaging window, and of "
+            "the centre of pressure ('cp_z_m', metres)."
+        ),
+    )
+    cp_mean_drift_m: float | None = Field(
+        default=None,
+        description=(
+            "How far the averaged centre of pressure moved over the last "
+            "'cp_steady_lag_iterations', metres."
+        ),
+    )
     iterations: int = Field(description="Iterations completed.")
     final_residual_rho: float = Field(description="Final log10 RMS[Rho].")
     converged: bool
@@ -1117,3 +1431,14 @@ class MeshResult(StrictModel):
     )
     targeting_iterations: int
     wall_time_s: float
+    fin_markers: list[FinMarkerInfo] = Field(
+        default_factory=list,
+        description=(
+            "One marker per fin (WALL_FIN_1..N, numbered by azimuth from "
+            "rocket +X counter-clockwise seen from the nose)."
+        ),
+    )
+    notes: list[str] = Field(
+        default_factory=list,
+        description="Remarks about how the geometry was prepared.",
+    )

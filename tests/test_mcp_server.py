@@ -41,6 +41,7 @@ SUPPORTING_TOOLS = {
     "preview_orientation",
     "radiation_shield_study",
     "sps30_housing_study",
+    "run_fin_deflection_sweep",
 }
 
 EXPECTED_TOOLS = SPECIFIED_TOOLS | SUPPORTING_TOOLS
@@ -61,6 +62,17 @@ Total CMz:      0.000000 | Pressure (   0%):   0.000000 | Friction (   0%): 0.00
 Total CFx:      0.410000 | Pressure (  70%):   0.287000 | Friction (  30%): 0.123000
 Total CFy:      0.000000 | Pressure (   0%):   0.000000 | Friction (   0%): 0.000000
 Total CFz:      0.260000 | Pressure (  95%):   0.247000 | Friction (   5%): 0.013000
+
+Surface name: WALL_FIN_1
+
+Total CL (  10.000%):   0.025000 | Pressure (  95%):   0.023750 | Friction (   5%): 0.001250
+Total CD (   5.000%):   0.021000 | Pressure (  70%):   0.014700 | Friction (  30%): 0.006300
+Total CMx (   0.000%):  0.000000 | Pressure (   0%):   0.000000 | Friction (   0%): 0.000000
+Total CMy (  40.000%): -0.020000 | Pressure (  90%):  -0.018000 | Friction (  10%): -0.002000
+Total CMz (   0.000%):  0.000500 | Pressure (   0%):   0.000000 | Friction (   0%): 0.000000
+Total CFx (   5.000%):  0.020500 | Pressure (  70%):   0.014350 | Friction (  30%): 0.006150
+Total CFy (   0.000%):  0.000000 | Pressure (   0%):   0.000000 | Friction (   0%): 0.000000
+Total CFz (  10.000%):  0.026000 | Pressure (  95%):   0.024700 | Friction (   5%): 0.001300
 """
 
 
@@ -460,7 +472,7 @@ def test_aerodynamic_simulation_returns_forces_and_torques(prepared_mesh):
         aoa_deg=5.0,
         mpi_ranks=1,
         hinge_axes=[
-            {"name": "fin_1", "point": [0.9, 0.05, 0.0], "direction": [0, 1, 0]}
+            {"name": "fin_1", "point": [0.9, 0.05, 0.0], "direction": [0, 1, 0], "marker": "WALL_FIN_1"}
         ],
     )
 
@@ -638,7 +650,7 @@ def test_sweep_runs_every_point_and_returns_curves(prepared_mesh):
         values=[0.5, 1.5, 2.5],
         fixed_params={"aoa_deg": 3.0},
         hinge_axes=[
-            {"name": "fin_1", "point": [0.9, 0.05, 0.0], "direction": [0, 1, 0]}
+            {"name": "fin_1", "point": [0.9, 0.05, 0.0], "direction": [0, 1, 0], "marker": "WALL_FIN_1"}
         ],
         mpi_ranks=1,
     )
@@ -660,7 +672,7 @@ def test_sweep_reports_the_servo_sizing_torque(prepared_mesh):
         param_name="aoa",
         values=[0.0, 5.0, 10.0],
         hinge_axes=[
-            {"name": "fin_1", "point": [0.9, 0.05, 0.0], "direction": [0, 1, 0]}
+            {"name": "fin_1", "point": [0.9, 0.05, 0.0], "direction": [0, 1, 0], "marker": "WALL_FIN_1"}
         ],
         mpi_ranks=1,
     )
@@ -811,7 +823,7 @@ def test_agent_can_save_and_reload_a_project(store, tmp_path):
         aoa_deg=4.0,
         velocity_val=2.2,
         hinge_axes=[
-            {"name": "fin_1", "point": [0.9, 0.05, 0.0], "direction": [0, 1, 0]}
+            {"name": "fin_1", "point": [0.9, 0.05, 0.0], "direction": [0, 1, 0], "marker": "WALL_FIN_1"}
         ],
         sweep_parameter="mach",
         sweep_values=[0.8, 1.6, 2.4],

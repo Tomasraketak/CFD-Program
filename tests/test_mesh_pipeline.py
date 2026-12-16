@@ -694,7 +694,6 @@ def test_fin_and_body_triangles_land_in_their_own_markers(tmp_path):
     WALL_FINS -- which is what a fin hinge torque restricted to the fins
     would have integrated.
     """
-    from backend.mesh_pipeline import MARKER_WALL_FINS
     from backend.sample_geometry import create_reference_rocket_step
 
     step = create_reference_rocket_step(tmp_path / "rocket.step")
@@ -709,7 +708,10 @@ def test_fin_and_body_triangles_land_in_their_own_markers(tmp_path):
         output,
     )
     body = _marker_centroids(output, MARKER_WALL_ROCKET)
-    fins = _marker_centroids(output, MARKER_WALL_FINS)
+    # One marker per fin now; together they are what WALL_FINS used to be.
+    fins = np.concatenate(
+        [_marker_centroids(output, f"WALL_FIN_{index}") for index in range(1, 5)]
+    )
     body_radius = 0.04  # the sample's 80 mm airframe
     # No fin surface in the body marker, no nose or body tube in the fins.
     assert np.hypot(body[:, 1], body[:, 2]).max() < 1.1 * body_radius

@@ -20,7 +20,7 @@ reference.
 ## 1. What this is
 
 The Model Context Protocol (MCP) is a standard way for AI assistants to call
-external tools. AeroThermalStudio ships an MCP server exposing **sixteen
+external tools. AeroThermalStudio ships an MCP server exposing **seventeen
 tools** covering everything the desktop program can do: CAD import, meshing,
 aerodynamic and thermal simulation, rendering, parametric sweeps, and project
 and settings management.
@@ -118,7 +118,7 @@ it while the assistant is working.
 
 ## 3. Tool reference
 
-All sixteen tools return a JSON object with an `ok` field. On failure,
+All seventeen tools return a JSON object with an `ok` field. On failure,
 `ok: false` and `error` carries a message intended to be acted on.
 
 ### 3.1 `set_geometry_and_mesh`
@@ -143,10 +143,13 @@ Import CAD, align it, build the domain, generate the mesh.
 | `pitch_axis` | string | null | CAD axis the model tilts about for an angle of attack, e.g. `+Z`; must be across the flow |
 | `sizing_altitude_m` | float | 0.0 | |
 | `max_targeting_iterations` | int | 4 | Remesh attempts to hit the cell band |
+| `fin_deflections` | list[object] | `[]` | Fins to turn before meshing: `{"name", "point", "direction", "angle_deg", "frame": "rocket"\|"cad", "solid_index"}`. +angle is right-handed about the hinge axis pointing out of the body. Each fin must be its own solid |
+| `fin_points` | list[list[3]] | `[]` | One point per fin (rocket axes) when the shape test is not enough |
+| `fuse_solids` | bool | true | Fuse a file of separate body and fin solids into one body |
 
 Returns `mesh_id`, `cell_count`, `within_target_band`, `reference_length_m`,
 `reference_diameter_m`, `reference_area_m2`, `estimated_yplus`,
-`boundary_markers`, `min_quality`, `poor_prism_count`, `wall_time_s`, plus `step_file_path`,
+`boundary_markers`, `fin_markers` (one `WALL_FIN_n` per fin, numbered by azimuth from rocket +X counter-clockwise seen from the nose), `min_quality`, `poor_prism_count`, `wall_time_s`, plus `step_file_path`,
 `scale_to_meters`, `nose_direction` and the notes saying how the last two
 were arrived at.
 
@@ -184,7 +187,9 @@ Run one RANS simulation point.
 | `aoa_deg` | float | 0.0 | ±90; beyond ±20 only indicative |
 | `sideslip_deg` | float | 0.0 | ±90; beyond ±20 only indicative |
 | `altitude_m` | float | 0.0 | −610 to 32 000 |
-| `hinge_axes` | list[object] | `[]` | `{"name", "point": [x,y,z], "direction": [u,v,w], "frame": "rocket"}` — rocket axes unless `frame` is `"solver"` |
+| `hinge_axes` | list[object] | `[]` | `{"name", "point": [x,y,z], "direction": [u,v,w], "frame": "rocket", "marker": "WALL_FIN_2"}` — rocket axes unless `frame` is `"solver"`; the torque comes from that fin's surface only, the nearest fin when `marker` is left out |
+| `cg_rocket_m` | list[3] | null | Centre of gravity, rocket axes; moments, C_l/C_m/C_n and the static margin are about it |
+| `averaging_window_iterations` | int | 0 | Average forces over the last N iterations and report the oscillation amplitude |
 | `reference_area_m2` | float | null | Overrides the measured value |
 | `reference_length_m` | float | null | Overrides the measured value |
 | `moment_origin` | list[3] | null | Overrides the default |
@@ -202,7 +207,15 @@ Returns `sim_id`, `mach`, `axis_convention`, `forces_rocket_frame_n`
 (`fx`/`fy`/`fz`), `forces_solver_frame_n`, `drag_n`, `lift_n`,
 `sideforce_n`, `coefficients` (`cd`/`cl`/`cs`/`cm_pitch`),
 `center_of_pressure_rocket_frame`, `center_of_pressure_solver_frame`,
-`hinge_torques`, `iterations`, `converged`, and `rescued` with `notes`.
+`hinge_torques` (with the `marker` used; `torque_nm` null when no fin surface
+was found — never a whole-rocket number), `iterations`, `converged`, and
+`rescued` with `notes`. Also `moment_rocket_nm` (`mx_yaw`, `my_pitch`,
+`mz_roll` about `moment_reference_rocket_m`), the coefficients `cn_normal`,
+`cy_side`, `cl_roll`, `cm_pitch_rocket`, `cn_yaw`, `static_margin_cal`
+(calibres, positive = stable), `per_marker` (force and moment on the body and
+on every fin), `fin_deflections_deg`, and with averaging
+`oscillation_amplitude` and `cp_mean_drift_m`. With fins deflected the centre
+of pressure is defined even at zero alpha; a pure roll command has none.
 
 **Two frames.** The *rocket frame* is the one the operator sees: nose along
 +Z, origin at the reference origin. Drag on a rocket flying nose-first is a
@@ -298,6 +311,7 @@ Batch simulations across a swept parameter, reusing one mesh.
 | `hinge_axes` | list[object] | `[]` | As above |
 | `mpi_ranks` | int | 10 | |
 | `stop_on_error` | bool | false | Abort at the first failure |
+| `cg_rocket_m` | list[3] | null | Moments and static margin of every point about it |
 
 Returns `sweep_id`, `points`, `curves`, `extremes` (including
 `servo_sizing_torque_nm`), `succeeded`, `failed`.
@@ -522,6 +536,33 @@ through that field itself — Schiller–Naumann drag, gravity and a discrete
 random walk from k and ω — and stops each at the wall it meets ("trap"). The
 Fluent package uses Fluent's DPM with the same boundary fates.
 
+### 3.17 `run_fin_deflection_sweep`
+
+Sweep the deflection of all-moving fins, optionally against several angles of
+attack (2D α × δ), and get the aerodynamic derivatives a flight simulator
+needs. Every deflection is re-meshed from the geometry of `mesh_id` with the
+fins turned; every alpha on it reuses that mesh.
+
+| Parameter | Type | Default | Notes |
+|---|---|---|---|
+| `mesh_id` | string | — | **Required.** A mesh of the *undeflected* rocket; its geometry settings are reused |
+| `fins` | list[object] | — | **Required.** Every movable fin: `{"name", "point", "direction", "frame": "rocket", "solid_index"}` |
+| `mode` | string | `"pitch"` | `pitch` (±Y fins push +X), `yaw` (±X fins push +Y), `roll` (all +δ), `single` |
+| `deflections_deg` | list[float] | `[-10,-5,0,5,10]` | Include 0 for the control increments |
+| `alphas_deg` | list[float] | `[0]` | Two or more give C_N_α and C_m_α |
+| `selected_fins` | list[string] | null | For `single` |
+| `velocity_type`, `velocity_val` | | `tas`, 50 | 20–80 m/s is solved incompressible |
+| `cg_rocket_m` | list[3] | null | Moments and static margin about it; give it |
+| `averaging_window_iterations` | int | 0 | For oscillating blunt bodies |
+
+Returns `points` (one row per α, δ: `cn`, `cy`, `cm_pitch`, `cn_yaw`,
+`cl_roll`, `cp_z_m`, `static_margin_cal`, `hinge_<fin>_nm`, `ch_<fin>`),
+`derivatives` (`per_degree` and `per_radian`: `CN_alpha`, `Cm_alpha`,
+`CN_delta`, `Cm_delta`, `Cn_delta`, `Cl_delta`, `Ch[<fin>]_alpha`,
+`Ch[<fin>]_delta`, with the conventions), `cp_vs_alpha`, `cp_vs_delta`, and
+`csv_path`, `derivatives_csv_path`, `json_path`. NaN is written as null.
+Slow: one mesh per deflection plus one solve per point.
+
 ---
 
 ## 4. Worked workflows
@@ -616,6 +657,32 @@ save_project(
 
 Tell the user the path. They open it with **File → Open project** and see
 exactly the setup you used.
+
+### 4.5 Control and stability study
+
+```
+set_geometry_and_mesh(step_file_path = "C:\\models\\rocket_separate_fins.step")
+   └─ fin_markers: WALL_FIN_1 (0 deg) ... WALL_FIN_4 (270 deg)
+
+run_aerodynamic_simulation(            check the setup at one point
+     mesh_id = mesh_id, velocity_type = "tas", velocity_val = 50,
+     aoa_deg = 4, cg_rocket_m = [0, 0, -0.62],
+     hinge_axes = [{"name": "fin_py", "point": [0, 0.04, -1.12],
+                    "direction": [0, 1, 0], "marker": "WALL_FIN_2"}])
+   └─ static_margin_cal, moment_rocket_nm, per_marker, hinge_torques
+
+run_fin_deflection_sweep(              derivatives for the simulator
+     mesh_id = mesh_id, mode = "pitch",
+     fins = [four radial hinges], deflections_deg = [-10, -5, 0, 5, 10],
+     alphas_deg = [0, 2, 4, 6], velocity_val = 50, cg_rocket_m = [0, 0, -0.62])
+   └─ derivatives.per_radian, cp_vs_alpha, json_path
+```
+
+Signs: +alpha gives +F_x (rocket); stable means `Cm_alpha` < 0 and a positive
+`static_margin_cal`. A positive fin deflection is right-handed about the hinge
+axis pointing out of the body: in pitch mode it pushes the rocket towards +X.
+For a blunt (cut-off) nose repeat with `averaging_window_iterations = 500`
+and quote `oscillation_amplitude` with the averaged numbers.
 
 ---
 
@@ -739,7 +806,7 @@ results with that context rather than as measurements.
 
 ## 9. The built-in assistant
 
-The same sixteen tools also back an assistant **inside the program**, on the
+The same seventeen tools also back an assistant **inside the program**, on the
 **AI Assistant** tab. It is for an operator who wants to type a request and
 have it carried out without running an external MCP client at all.
 

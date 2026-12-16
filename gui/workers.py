@@ -276,6 +276,56 @@ class SweepWorker(_BaseWorker):
             self._fail(error)
 
 
+class ControlSweepWorker(_BaseWorker):
+    """Runs a fin deflection sweep (one mesh per deflection) in the background."""
+
+    def __init__(self, mesh_request, run_request, fins, mode, deltas, alphas,
+                 output_root: Path, runner: SolverRunner) -> None:
+        super().__init__()
+        self.mesh_request = mesh_request
+        self.run_request = run_request
+        self.fins = fins
+        self.mode = mode
+        self.deltas = deltas
+        self.alphas = alphas
+        self.output_root = Path(output_root)
+        self.runner = runner
+
+    def cancel(self) -> None:
+        """Stop the running case and the sweep."""
+        super().cancel()
+        self.runner.cancel()
+
+    @QtCore.Slot()
+    def run(self) -> None:
+        try:
+            from backend.control_sweep import run_control_sweep
+
+            def on_point(point) -> None:
+                state = "ok" if point.succeeded else f"failed: {point.error}"
+                self.signals.progress.emit(
+                    f"delta {point.delta_deg:+g} deg, alpha {point.alpha_deg:g} deg ({state})"
+                )
+
+            result = run_control_sweep(
+                self.mesh_request,
+                self.run_request,
+                self.fins,
+                mode=self.mode,
+                deltas_deg=self.deltas,
+                alphas_deg=self.alphas,
+                output_root=self.output_root,
+                runner=self.runner,
+                on_point=on_point,
+                on_line=lambda line: None,
+            )
+            result.write_csv(self.output_root / "control_sweep.csv")
+            result.write_json(self.output_root / "control_sweep.json")
+            self.signals.finished.emit(result)
+        except BaseException as error:  # noqa: BLE001 - reported to the UI
+            self._fail(error)
+
+
 class TaskWorker(_BaseWorker):
     """Runs any function off the GUI thread.
 

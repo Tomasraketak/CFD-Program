@@ -87,6 +87,17 @@ Total CFz:      0.260000 | Pressure (  95%):   0.247000 | Friction (   5%): 0.01
 Surface name: WALL_ROCKET
 Total CL:       0.100000 | Pressure (  95%):   0.095000 | Friction (   5%): 0.005000
 Total CD:       0.200000 | Pressure (  70%):   0.140000 | Friction (  30%): 0.060000
+
+Surface name: WALL_FIN_1
+
+Total CL (  20.000%):   0.050000 | Pressure (  95%):   0.047500 | Friction (   5%): 0.002500
+Total CD (  10.000%):   0.042000 | Pressure (  70%):   0.029400 | Friction (  30%): 0.012600
+Total CMx (   0.000%):  0.000000 | Pressure (   0%):   0.000000 | Friction (   0%): 0.000000
+Total CMy (  50.000%): -0.025000 | Pressure (  90%):  -0.022500 | Friction (  10%): -0.002500
+Total CMz (   0.000%):  0.001000 | Pressure (   0%):   0.000000 | Friction (   0%): 0.000000
+Total CFx (  10.000%):  0.041000 | Pressure (  70%):   0.028700 | Friction (  30%): 0.012300
+Total CFy (   0.000%):  0.002000 | Pressure (   0%):   0.000000 | Friction (   0%): 0.000000
+Total CFz (  20.000%):  0.052000 | Pressure (  95%):   0.049400 | Friction (   5%): 0.002600
 """
 
 
@@ -550,7 +561,12 @@ def test_run_aero_case_produces_a_complete_result(mesh_file, tmp_path):
     )
     request = make_request(
         hinge_axes=[
-            HingeAxis(name="fin_pitch", point=[0.9, 0.05, 0.0], direction=[0, 1, 0])
+            HingeAxis(
+                name="fin_pitch",
+                point=[0.9, 0.05, 0.0],
+                direction=[0, 1, 0],
+                marker="WALL_FIN_1",
+            )
         ]
     )
     result = run_aero_case(

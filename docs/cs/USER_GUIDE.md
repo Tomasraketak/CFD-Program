@@ -263,6 +263,7 @@ M 2.000  |  V 680.6 m/s  |  p 101.3 kPa  |  T 288.2 K
 | Name | Označení ve výsledcích a křivkách |
 | Point | Libovolný bod na ose závěsu, metry, v osách rakety (špička podél +Z) |
 | Direction | Osa otáčení, v osách rakety |
+| Fin surface | Marker křidélka (`WALL_FIN_n`), z jehož sil se moment počítá; *Automatic* vezme křidélko, kterému je osa nejblíž |
 
 Osa závěsu se kreslí do náhledu přes stojící model, takže je vidět, jestli
 sedí na křidélku. Projekty uložené dřív, než osy rakety existovaly, mají
@@ -270,12 +271,23 @@ závěsy v soustavě řešiče; při otevření se převedou a znamenají přesn
 závěs.
 
 **Jak se moment počítá.** Řešič hlásí aerodynamický moment kolem referenčního
-bodu. To není, co cítí servo. Program:
+bodu. To není, co cítí servo — a síla a moment *celé rakety* také ne: odpor
+špičky a trupu nemá s tím, co drží křidélko, nic společného. Každé křidélko
+proto má v síti vlastní marker a SU2 hlásí sílu a moment na každém markeru
+zvlášť (bloky jednotlivých ploch v `forces_breakdown.dat`). Program:
 
-1. Vezme celkovou sílu a moment kolem referenčního bodu;
+1. Vezme sílu a moment **jen na ploše daného křidélka** (jeho marker
+   `WALL_FIN_n`), kolem referenčního bodu řešiče;
 2. Přenese moment do vašeho bodu závěsu pomocí vztahu pro posun osy
    `M_závěs = M_ref + (r_ref − r_závěs) × F`;
 3. Promítne výsledek do vašeho směru závěsu.
+
+Bez markeru se křidélko vybere samo: to, jehož plocha leží nejblíž polopřímce
+osy závěsu vedoucí ven z trupu. Log i poznámky výsledku řeknou, které
+křidélko bylo vzato. Když žádnou plochu křidélka určit nelze — síť z doby
+před vlastními markery křidélek, se všemi křidélky v jednom markeru
+`WALL_FINS` — moment se hlásí jako *nedefinovaný* s poznámkou, ať síť
+vytvoříte znovu. Nikdy se nebere z celé rakety.
 
 Výstupem je skalár v newtonmetrech. Otáčet křidélkem může jen složka podél
 osy; zbytek nese ložisko.
@@ -286,9 +298,152 @@ směru otočí znaménko. Pro návrh serva je rozhodující velikost.
 **Kontrola.** Síla působící přesně skrz osu závěsu dává přesně nulový moment,
 bez ohledu na to, kde leží reference řešiče. Toto ověřují testy.
 
+### Řízená křidélka a jejich natočení
+
+Celopohyblivá křidélka se natáčejí **před síťováním**, přímo v modelu CAD.
+V tabulce *Movable fins* je každý řádek jedno křidélko: jeho osa otáčení (bod
+a směr, v osách rakety, metry), natočení ve stupních a volitelně, které
+těleso ze STEP souboru to je (`Solid #`, počítáno od 0; prázdné vezme těleso
+nejbližší ose). *4 fins (+)* vyplní čtyři radiální osy na 0, 90, 180 a 270°.
+
+- STEP soubor musí obsahovat **každé křidélko jako samostatné těleso**, tak
+  jak Fusion 360 exportuje návrh, jehož tělesa nebyla sloučena. Program
+  otočí každé křidélko kolem jeho osy a pak vše sjednotí do jednoho
+  vodotěsného tělesa. Kořen křidélka zasahující do trupu nevadí — sjednocení
+  ho čistě odřízne.
+- Po sjednocení musí vzniknout **právě jedno těleso**. Pokud se křidélko
+  natočilo tak, že se trupu nedotýká, síť se odmítne s vysvětlením, místo aby
+  se síťovaly volně plovoucí díly.
+- Soubor ze samostatných těles se sjednotí i bez natočení (*Fuse body and
+  fins into one solid*, ve výchozím stavu zapnuto).
+- Raketa s natočenými křidélky je jiná geometrie: nikdy nepoužije síť
+  nenatočené rakety.
+
+**Znaménko.** Kladné natočení otáčí křidélkem pravotočivě kolem osy závěsu
+**mířící ven z trupu** (osa zadaná dovnitř se nejprve otočí, takže znaménko
+nikdy nezávisí na tom, jak byla napsána). U křidélka na azimutu φ — měřeno
+v osách rakety od +X k +Y — kladné natočení nakloní náběžnou hranu směrem
+(sin φ, −cos φ, 0) a síla křidélka ji následuje:
+
+| Křidélko | +δ tlačí raketu směrem |
+|---|---|
+| na +Y (φ = 90°) | +X — stejně jako kladný úhel náběhu |
+| na −Y (φ = 270°) | −X |
+| na +X (φ = 0°) | −Y |
+| na −X (φ = 180°) | +Y |
+| všechna čtyři +δ | klonění po směru hodinových ručiček při pohledu od špičky (záporné M_z) |
+
+Každá nová síť má jeden marker na křidélko, `WALL_FIN_1` … `WALL_FIN_N`,
+číslované podle azimutu od +X rakety proti směru hodinových ručiček při
+pohledu od špičky. Log vypíše každé s azimutem a natočením a pole *Fin
+surface* u závěsu je nabízí.
+
+### Těžiště, momenty a znaménka
+
+Zaškrtněte *Take moments about the centre of gravity* a zadejte těžiště
+v osách rakety: těžiště 0,62 m za špičkou je (0, 0, −0,62). Výsledek pak
+v tabulce *Moments and loads* obsahuje:
+
+| Veličina | Význam |
+|---|---|
+| M_x, M_y, M_z | Moment kolem těžiště, osy rakety, N·m: M_x zatáčení, M_y klopení, M_z klonění |
+| C_N, C_Y | F_x/(q·S) a F_y/(q·S): normálová síla v rovině klopení a zatáčení |
+| C_m, C_n, C_l | M_y, M_x, M_z dělené q·S·L — klopení, zatáčení, klonění |
+| Static margin | (z_těžiště − z_působiště)/D v kalibrech: o kolik leží působiště za těžištěm |
+| Po plochách | Síla a moment na trupu a na každém křidélku zvlášť |
+
+Znaménka: kladný úhel náběhu dává sílu podél +X rakety, kladné vybočení
+podél +Y. Staticky stabilní raketa má při kladném náběhu **C_m < 0**
+(C_m_α < 0), při kladném vybočení **C_n > 0** a **kladnou statickou
+zásobu**; obvyklý cíl je jeden až dva kalibry. Těžiště se zároveň stane
+momentovým počátkem řešiče, takže `C_m` z řešiče i z tabulky souhlasí.
+
+### Průměrování kmitajícího řešení
+
+Tupá špička — raketa s odříznutým hrotem — odtrhává víry, které ustálený RANS
+nikdy neutlumí: síly kmitají donekonečna a poslední iterace je tam, kde se
+cyklus zrovna zastavil. *Average over* N iterací (ve skupině *Moments and
+stability*) nahradí poslední iteraci průměrem posledních N, pro celek i pro
+každé křidélko, a hlásí **amplitudu kmitání** (max − min v okně) každého
+součinitele i působiště. Se zapnutým průměrováním se běh považuje za
+konvergovaný i tehdy, když se průměrný odpor přestane měnit a průměrné
+působiště se za posledních 200 iterací posune o méně než 1 mm; pokud se ještě
+posouvalo, řekne to poznámka. Rozumné okno je 500 iterací.
+
+### Sweep natočení křidélek a derivace
+
+*Fin sweep* zasíťuje každé natočení z *Deflections* a na každém spočte
+všechny úhly náběhu z *Alphas* — 2D sweep α × δ za jednu síť na natočení.
+*Sweep mode* určuje, která křidélka se hýbou:
+
+| Režim | Křidélka a zesílení |
+|---|---|
+| Pitch | křidélka podél ±Y, +δ a −δ, takže obě tlačí k +X |
+| Yaw | křidélka podél ±X, takže obě tlačí k +Y |
+| Roll | všechna křidélka +δ |
+| Single | první křidélko tabulky |
+
+Křidélka v uspořádání X sdílejí povel klopení či zatáčení mezi všechna čtyři.
+Mezi natočení zařaďte 0: každý natočený bod pak nese **řídicí přírůstek** —
+rozdíl síly a momentu proti nenatočenému běhu při stejném náběhu, i s polohou,
+kde řídicí síla působí. Čistý povel klonění má moment a žádnou sílu, takže
+nemá působiště; výsledek to řekne a uvede moment.
+
+Výsledkem je tabulka derivací, na stupeň i na radián: C_N_α, C_m_α, C_N_δ,
+C_m_δ, C_n_δ, C_l_δ a pro každé křidélko C_h_α a C_h_δ (moment na ose
+dělený q·S·L). Jsou to směrnice přímky proložené body při δ = 0 (pro α) a
+při α = 0 (pro δ). Záložka *Fin sweep* kreslí působiště proti náběhu pro
+každé natočení a součinitele proti natočení; do složky sweepu se zapíše
+`control_sweep.csv`, `control_sweep_derivatives.csv` a `control_sweep.json`
+(pro simulátor letu).
+
+### Příklad studie: působiště, natočení, odříznutá špička
+
+Otázka: jak se působiště posouvá s náběhem, o kolik ho posune povel klopení a
+jak se to celé změní s odříznutou špičkou? Při 20–80 m/s program řeší
+nestlačitelně (INC_RANS).
+
+1. Exportujte raketu z CAD s trupem a čtyřmi křidélky jako samostatnými
+   tělesy. Otevřete ji, zkontrolujte směr špičky a zadejte těžiště.
+2. Vyplňte tabulku křidélek tlačítkem *4 fins (+)*; Z nastavte na polohu os
+   (např. −1,12) a poloměr bodu na poloměr trupu.
+3. Zasíťujte jednou bez natočení a spusťte α = 4° při 50 m/s pro kontrolu:
+   log vypíše čtyři markery křidélek a statickou zásobu.
+4. *Fin sweep*: režim *Pitch*, natočení `-10, -5, 0, 5, 10`, náběhy
+   `0, 2, 4, 6`. Záložka *Fin sweep* ukáže x_CP(α) pro každé δ; log vypíše
+   C_m_α, C_m_δ a C_h_δ — servo potřebuje |C_h|·q·S·L při největším natočení
+   a rychlosti.
+5. Zopakujte se STEPem s tupou špičkou a *Average over* 500. Porovnejte
+   x_CP(α) a statickou zásobu; k průměrným číslům uveďte amplitudu kmitání.
+
 ---
 
 ## 6. Síť
+
+### Křidélka, nohy a patky
+
+Ne každý vyčnívající díl je křidélko. Za křidélko se považuje díl tvaru
+křidélka — tenká plochá deska v rovině procházející osou rakety. Přistávací
+nohy (tenké ve dvou směrech), patky pro kolejnici a pouzdra (tenké v žádném)
+zůstávají v markeru trupu `WALL_ROCKET`, takže jejich odpor se nikdy
+nepřičte k momentu křidélka. Když test tvaru nestačí, zadejte do *Fin points*
+po jednom bodu na každém křidélku (osy rakety); křidélky jsou pak právě díly
+nejbližší těmto bodům.
+
+Skutečná geometrie přidává dvě síťovací pasti, obě ošetřené:
+
+- **Plochy uzavřené samy do sebe.** Gmsh některé uzavřené plochy nezasíťuje
+  („Impossible to mesh periodic surface“). Těleso se rozřízne dvěma rovinami
+  procházejícími jeho osou a každá uzavřená plocha, která obepíná vlastní osu
+  — noha, trubka vodítka, torusový přechod — dostane ještě řez touto osou.
+  Když plocha stále odmítá, plochy se síťují po jedné, aby se našla, a jen ta
+  se zkusí znovu algoritmem MeshAdapt a s opravou geometrie.
+- **Úzké mezery.** Mezi nohou a trupem (pár milimetrů) by do sebe vrstvy
+  prizmat obou stěn vrostly. Každý vrchol vyšle paprsek ve směru růstu; vrstvy
+  smějí zaplnit nejvýš 40 % vzdálenosti k protější stěně. Kde se povrch už
+  sám dotýká (kvádr tečně položený na trup), jsou ty trojúhelníky zmrazeny, a
+  vrstva, kterou ani tak nejde čistě postavit, se postaví se zmraženými
+  vrcholy a varováním, místo aby síť selhala.
 
 ### Rozlišení (Resolution)
 
@@ -476,7 +631,11 @@ potřebuje paměť a příliš mnoho jich na velké síti vyčerpá 16 GB.
 | Síly | F_x, F_y, F_z | Složky podél **os rakety**, newtony: F_z ve směru špičky |
 | Odpor / vztlak / boční síla | | V soustavě proudu, newtony |
 | Působiště | | Poloha na ose Z rakety, metry (záporná: za počátkem) |
-| Moment na závěsu | τ | Newtonmetry na každém závěsu |
+| Moment na závěsu | τ | Newtonmetry na každém závěsu, z plochy daného křidélka |
+| Momenty | M_x, M_y, M_z | Kolem těžiště (nebo počátku řešiče), osy rakety: zatáčení, klopení, klonění |
+| Součinitele klonění / klopení / zatáčení | C_l, C_m, C_n | M_z, M_y, M_x dělené q·S·L |
+| Statická zásoba | | Kalibry, kladná = stabilní (potřebuje těžiště) |
+| Po plochách | | Síla a moment na trupu a na každém křidélku |
 
 Zde `q = ½ρV²` je dynamický tlak, `S` referenční plocha (průřez tělesa, není-li
 přepsána) a `L` referenční délka (průměr tělesa, není-li přepsána).
@@ -492,7 +651,7 @@ s raketou. Soustava proudu je zarovnaná s prouděním. Při nulovém úhlu náb
 splývají; při úhlu se liší přesně o něj. Odpor a vztlak jsou z definice
 veličiny v soustavě proudu.
 
-**Působiště** hlásí `NaN` při nulovém úhlu náběhu i vybočení a vždy, když je příčná síla pod 5 % osové — to je numerický šum a dělení šumu momentu šumem síly jednou umístilo působiště 5,9 m před špičku. Obecně je `NaN`, když není příčná síla — při nulovém náběhu na
+**Působiště** se při natočených křidélkách počítá i při nulovém úhlu náběhu — příčná síla je pak skutečná řídicí síla. Bez natočení hlásí `NaN` při nulovém úhlu náběhu i vybočení a vždy, když je příčná síla pod 5 % osové — to je numerický šum a dělení šumu momentu šumem síly jednou umístilo působiště 5,9 m před špičku. Obecně je `NaN`, když není příčná síla — při nulovém náběhu na
 symetrickém tělese působiště skutečně není definováno a uvést číslo by svádělo
 věřit něčemu bezvýznamnému. Spusťte při 2–5°, abyste dostali použitelnou
 hodnotu.
@@ -815,7 +974,7 @@ spuštění.
 ## 12. AI asistent
 
 Záložka **AI Assistant** umožňuje napsat běžnou větou, co chcete, a nechat to
-program udělat. Asistent sahá na program přesně přes těch šestnáct nástrojů,
+program udělat. Asistent sahá na program přesně přes těch sedmnáct nástrojů,
 které vystavuje MCP server — umí tedy to, co umíte vy přes rozhraní, a nic
 víc.
 

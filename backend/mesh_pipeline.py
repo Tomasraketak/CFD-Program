@@ -47,8 +47,11 @@ from backend.su2_mesh import (
     merge_nodes,
 )
 from core.atmosphere import isa_state
+from backend.mesh_info import write_mesh_info
+from core.frames import to_rocket
 from core.models import (
     DomainShape,
+    FinMarkerInfo,
     GeometryParams,
     MeshRequest,
     MeshResult,
@@ -283,12 +286,48 @@ def alignment_rotation(
     return np.array([flow, axis, third])
 
 
+@dataclass
+class AlignmentTransform:
+    """How CAD coordinates were carried into the solver frame (CAD units).
+
+    ``aligned = rotation @ (cad - origin) - shift``
+    """
+
+    rotation: np.ndarray
+    origin: np.ndarray
+    shift: np.ndarray
+
+    def point(self, cad_point) -> np.ndarray:
+        """A CAD point in aligned coordinates (still CAD units)."""
+        return self.rotation @ (np.asarray(cad_point, float) - self.origin) - self.shift
+
+    def direction(self, cad_direction) -> np.ndarray:
+        """A CAD direction in aligned coordinates."""
+        return self.rotation @ np.asarray(cad_direction, float)
+
+
 def _apply_alignment(
     entities: list[tuple[int, int]],
     nose_vector: tuple[float, float, float],
     reference_origin: tuple[float, float, float],
     pitch_axis: tuple[float, float, float] | None = None,
 ) -> np.ndarray:
+    """Translate and rotate the model into wind-tunnel coordinates.
+
+    Returns the rotation; :func:`_apply_alignment_tracked` returns the whole
+    transform.
+    """
+    return _apply_alignment_tracked(
+        entities, nose_vector, reference_origin, pitch_axis
+    ).rotation
+
+
+def _apply_alignment_tracked(
+    entities: list[tuple[int, int]],
+    nose_vector: tuple[float, float, float],
+    reference_origin: tuple[float, float, float],
+    pitch_axis: tuple[float, float, float] | None = None,
+) -> AlignmentTransform:
     """Translate and rotate the model into wind-tunnel coordinates.
 
     The body axis ends up along +X with the reference origin at (0, 0, 0),
@@ -327,6 +366,7 @@ def _apply_alignment(
 
     occ.synchronize()
 
+    shift = np.zeros(3)
     if not np.any(origin != 0.0):
         # No reference point given: put the nose tip at the origin, on the
         # body's axis. Everything downstream -- the centre of pressure, the
@@ -350,7 +390,7 @@ def _apply_alignment(
                 occ.translate(entities, *(-shift))
                 occ.synchronize()
 
-    return rotation
+    return AlignmentTransform(rotation=rotation, origin=origin, shift=shift)
 
 
 # ---------------------------------------------------------------------------
@@ -645,11 +685,430 @@ def classify_wall_surfaces(
         airframe_radius = float(radius_array[order][np.searchsorted(cumulative, midpoint)])
 
     threshold = fin_radius_ratio * airframe_radius
-    airframe = [
-        tag for tag, radius in zip(surface_tags, radii) if radius <= threshold
+    # A face that wraps the axis -- the base disk, which OpenCASCADE unites
+    # with the flush trailing-edge faces of the fins into one face reaching
+    # out to the fin tips -- is body, however far it reaches. Left with the
+    # fins it would join all of them into one "fin" and put the base drag
+    # into the fin forces.
+    wraps_axis = [
+        _bbox_wraps_axis(gmsh.model.getBoundingBox(2, tag), airframe_radius)
+        for tag in surface_tags
     ]
-    fins = [tag for tag, radius in zip(surface_tags, radii) if radius > threshold]
+    airframe = [
+        tag
+        for tag, radius, wraps in zip(surface_tags, radii, wraps_axis)
+        if radius <= threshold or wraps
+    ]
+    fins = [
+        tag
+        for tag, radius, wraps in zip(surface_tags, radii, wraps_axis)
+        if radius > threshold and not wraps
+    ]
     return airframe, fins, airframe_radius
+
+
+def _bbox_wraps_axis(box, airframe_radius: float) -> bool:
+    """True when a face's box straddles the axis in both transverse directions."""
+    margin = 0.25 * airframe_radius
+    return (
+        box[1] < -margin and box[4] > margin and box[2] < -margin and box[5] > margin
+    )
+
+
+# ---------------------------------------------------------------------------
+# Fins: deflection, fusing, recognition and per-fin markers
+# ---------------------------------------------------------------------------
+
+# Marker name prefix of the individual fins: WALL_FIN_1 .. WALL_FIN_N.
+MARKER_WALL_FIN_PREFIX = "WALL_FIN_"
+
+
+def fin_marker_name(index: int) -> str:
+    """The marker of the ``index``-th fin, counted from 1 by azimuth."""
+    return f"{MARKER_WALL_FIN_PREFIX}{index}"
+
+
+def is_fin_marker(name: str) -> bool:
+    """True for WALL_FIN_<n>, and for the legacy all-fins WALL_FINS."""
+    return name == MARKER_WALL_FINS or (
+        name.startswith(MARKER_WALL_FIN_PREFIX) and name[len(MARKER_WALL_FIN_PREFIX):].isdigit()
+    )
+
+
+@dataclass
+class DeflectedFin:
+    """A fin that was turned before meshing, in the solver frame (metres)."""
+
+    name: str
+    angle_deg: float
+    point: np.ndarray
+    direction: np.ndarray
+
+
+def _volume_mass(tag: int) -> float:
+    try:
+        return float(gmsh.model.occ.getMass(3, tag))
+    except Exception:  # pragma: no cover - degenerate solid
+        return 0.0
+
+
+def _hinge_in_aligned_cad(
+    hinge, transform: AlignmentTransform, scale: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """A hinge's point and unit direction in aligned coordinates, CAD units."""
+    from core.frames import Frame
+
+    if hinge.frame is Frame.CAD:
+        point = transform.point(hinge.point)
+        direction = transform.direction(hinge.unit_direction())
+    else:
+        point = np.asarray(hinge.solver_point(), dtype=float) / scale
+        direction = np.asarray(hinge.solver_direction(), dtype=float)
+    return point, direction / np.linalg.norm(direction)
+
+
+def _outward(direction: np.ndarray, point: np.ndarray, fallback: np.ndarray) -> np.ndarray:
+    """Flip a hinge direction so it points away from the body axis (+X)."""
+    radial = np.array([0.0, point[1], point[2]])
+    if np.linalg.norm(radial) < 1.0e-9 * max(1.0, float(np.linalg.norm(point))):
+        radial = np.array([0.0, fallback[1], fallback[2]])
+    return -direction if float(np.dot(direction, radial)) < 0.0 else direction
+
+
+def _deflect_and_fuse(
+    geometry: GeometryParams,
+    transform: AlignmentTransform,
+    report: "HealingReport",
+    notify: callable,
+) -> list[DeflectedFin]:
+    """Turn the selected fins about their hinges, then fuse every solid.
+
+    Runs on the aligned model, still in CAD units. Rotating after alignment
+    rather than before keeps the frame identical between a deflected and an
+    undeflected mesh of the same file, so their forces can be subtracted:
+    centring the model on its bounding box after turning a fin would move
+    the origin by a fraction of a millimetre, and that is a moment arm.
+
+    The fin root may reach into the tube; the fuse cuts it off cleanly. What
+    must come out is exactly one solid. Anything else -- a fin turned so far
+    it no longer touches the body, or a boolean OpenCASCADE could not do --
+    stops here with an explanation rather than producing a mesh of floating
+    parts.
+    """
+    occ = gmsh.model.occ
+    scale = geometry.scale_to_meters
+    volumes = sorted(tag for _, tag in gmsh.model.getEntities(3))
+    deflections = list(geometry.fin_deflections)
+    if not deflections and (len(volumes) <= 1 or not geometry.fuse_solids):
+        return []
+    if deflections and len(volumes) <= 1:
+        raise MeshPipelineError(
+            "fin deflection needs each fin as a solid of its own in the STEP "
+            "file, and this file holds a single solid with the fins already "
+            "merged into the body. Export the body and the fins as separate "
+            "bodies (in Fusion 360: do not combine them), or use the "
+            "undeflected geometry."
+        )
+
+    masses = {tag: _volume_mass(tag) for tag in volumes}
+    body = max(volumes, key=lambda tag: masses[tag])
+    centres = {tag: np.asarray(occ.getCenterOfMass(3, tag), dtype=float) for tag in volumes}
+    turned: list[DeflectedFin] = []
+    used: set[int] = set()
+    for item in deflections:
+        point, direction = _hinge_in_aligned_cad(item.hinge, transform, scale)
+        # Outward first: a radial hinge line also passes through the fin on
+        # the opposite side of the body, so the nearest solid is measured to
+        # the half-line running out of the body, not to the whole line.
+        direction = _outward(direction, point, point)
+        if item.solid_index is not None:
+            if item.solid_index >= len(volumes):
+                raise MeshPipelineError(
+                    f"fin '{item.name}': solid_index {item.solid_index} does not "
+                    f"exist; the file holds {len(volumes)} solids (0-"
+                    f"{len(volumes) - 1})."
+                )
+            solid = volumes[item.solid_index]
+        else:
+            candidates = [tag for tag in volumes if tag != body and tag not in used]
+            if not candidates:
+                raise MeshPipelineError(
+                    f"fin '{item.name}': no solid left to turn -- every solid "
+                    "other than the body is already assigned to another fin."
+                )
+            solid = min(
+                candidates,
+                key=lambda tag: _distance_to_ray(centres[tag], point, direction),
+            )
+        if solid == body:
+            raise MeshPipelineError(
+                f"fin '{item.name}' selects the largest solid, which is the "
+                "body; choose the fin's own solid_index."
+            )
+        if solid in used:
+            raise MeshPipelineError(
+                f"fin '{item.name}' selects a solid already turned by another fin."
+            )
+        used.add(solid)
+        direction = _outward(direction, point, centres[solid])
+        if abs(item.angle_deg) > 1.0e-12:
+            occ.rotate(
+                [(3, solid)], *(float(v) for v in point), *(float(v) for v in direction),
+                math.radians(item.angle_deg),
+            )
+        turned.append(
+            DeflectedFin(
+                name=item.name,
+                angle_deg=float(item.angle_deg),
+                point=point * scale,
+                direction=direction,
+            )
+        )
+    occ.synchronize()
+    if turned:
+        notify(
+            "turned "
+            + ", ".join(f"{fin.name} by {fin.angle_deg:+g} deg" for fin in turned)
+        )
+
+    others = [(3, tag) for tag in volumes if tag != body]
+    if others and (geometry.fuse_solids or deflections):
+        try:
+            occ.fuse([(3, body)], others)
+            occ.synchronize()
+        except Exception as error:
+            raise MeshPipelineError(
+                f"fusing the body and {len(others)} other solid(s) into one "
+                f"failed in OpenCASCADE: {error}"
+            ) from error
+        count = len(gmsh.model.getEntities(3))
+        if count != 1:
+            message = (
+                f"fusing the {len(volumes)} solids of the file left {count} "
+                "separate solids instead of one body. A part does not touch "
+                "the body"
+                + (
+                    " -- most likely a fin turned so far its root left the tube; "
+                    "check the hinge point (it should lie on the root, inside or "
+                    "on the tube) and the angle"
+                    if deflections
+                    else ""
+                )
+                + "."
+            )
+            if deflections:
+                raise MeshPipelineError(message)
+            report.notes.append(message)
+        else:
+            report.notes = [note for note in report.notes if "separate solids present" not in note]
+            report.notes.append(
+                f"{len(volumes)} solids fused into one body"
+                + (f", {len(turned)} fin(s) turned first" if turned else "")
+            )
+    return turned
+
+
+def _distance_to_ray(point: np.ndarray, start: np.ndarray, direction: np.ndarray) -> float:
+    """Distance from a point to the half-line ``start + t * direction``, t >= 0."""
+    offset = np.asarray(point, float) - np.asarray(start, float)
+    along = float(np.dot(offset, direction))
+    if along < 0.0:
+        return float(np.linalg.norm(offset))
+    return float(np.linalg.norm(offset - along * direction))
+
+
+def _distance_to_axis(point: np.ndarray, line_point: np.ndarray, direction: np.ndarray) -> float:
+    offset = np.asarray(point, float) - np.asarray(line_point, float)
+    return float(np.linalg.norm(offset - np.dot(offset, direction) * direction))
+
+
+def connected_face_groups(face_tags: list[int]) -> list[list[int]]:
+    """Split faces into groups that share edges: one group per fin.
+
+    Two fins never share an edge -- each meets only the body -- while the
+    faces of one fin do, so the connected components of the face-edge graph
+    are the individual fins (and any other appendage).
+    """
+    parent = {tag: tag for tag in face_tags}
+
+    def find(tag: int) -> int:
+        while parent[tag] != tag:
+            parent[tag] = parent[parent[tag]]
+            tag = parent[tag]
+        return tag
+
+    owner: dict[int, int] = {}
+    for tag in face_tags:
+        for _, curve in gmsh.model.getBoundary([(2, tag)], oriented=False, combined=False):
+            curve = abs(int(curve))
+            if curve in owner:
+                parent[find(tag)] = find(owner[curve])
+            else:
+                owner[curve] = tag
+    groups: dict[int, list[int]] = {}
+    for tag in face_tags:
+        groups.setdefault(find(tag), []).append(tag)
+    return sorted(groups.values(), key=lambda group: min(group))
+
+
+@dataclass
+class FaceGroupShape:
+    """Area-weighted shape of a group of faces."""
+
+    area: float
+    centroid: np.ndarray
+    extents: np.ndarray  # principal standard deviations, ascending
+    axes: np.ndarray  # columns: principal directions, matching extents
+
+
+def face_group_shape(face_tags: list[int]) -> FaceGroupShape:
+    """Second moments of a group of faces, from OpenCASCADE's own integrals.
+
+    The covariance of the surface about its centroid is recovered from the
+    inertia tensor ``J = integral (r^2 I - r r^T) dA`` that OpenCASCADE
+    reports about each face's own centre, carried to the group centroid by
+    the parallel-axis theorem. Its eigenvalues are the squared spreads of the
+    surface along its principal directions: a fin is thin in one of them and
+    long in two, a leg long in one only, a rail button in none.
+    """
+    occ = gmsh.model.occ
+    areas, centres, tensors = [], [], []
+    for tag in face_tags:
+        try:
+            area = float(occ.getMass(2, tag))
+        except Exception:  # pragma: no cover - degenerate face
+            continue
+        if area <= 0.0:
+            continue
+        areas.append(area)
+        centres.append(np.asarray(occ.getCenterOfMass(2, tag), dtype=float))
+        tensors.append(np.asarray(occ.getMatrixOfInertia(2, tag), dtype=float).reshape(3, 3))
+    if not areas:
+        return FaceGroupShape(0.0, np.zeros(3), np.zeros(3), np.eye(3))
+    total = float(sum(areas))
+    centroid = sum(a * c for a, c in zip(areas, centres)) / total
+    inertia = np.zeros((3, 3))
+    for area, centre, tensor in zip(areas, centres, tensors):
+        d = centre - centroid
+        inertia += tensor + area * (float(d @ d) * np.eye(3) - np.outer(d, d))
+    covariance = 0.5 * np.trace(inertia) * np.eye(3) - inertia
+    values, vectors = np.linalg.eigh(covariance / total)
+    return FaceGroupShape(
+        area=total,
+        centroid=centroid,
+        extents=np.sqrt(np.clip(values, 0.0, None)),
+        axes=vectors,
+    )
+
+
+# A fin is flat: its thickness spread is under this fraction of its chord
+# or span spread (a 4 mm plate 70 mm wide is about 0.05).
+FIN_FLATNESS = 0.25
+
+
+def is_fin_shaped(shape: FaceGroupShape, airframe_radius: float) -> bool:
+    """A thin, flat plate in a plane that contains the rocket axis (+X).
+
+    That is what a fin is and what a landing leg (thin in two directions),
+    a rail button (thin in none) or a camera pod (not flat) is not.
+    """
+    if shape.area <= 0.0:
+        return False
+    thin, middle, _ = shape.extents
+    if middle <= 0.0 or thin > FIN_FLATNESS * middle:
+        return False
+    normal = shape.axes[:, 0]
+    if abs(normal[0]) > 0.35:  # plate across the flow, not along it
+        return False
+    # Distance of the rocket axis from the plate's plane.
+    offset = abs(normal[1] * shape.centroid[1] + normal[2] * shape.centroid[2])
+    return offset <= max(0.5 * airframe_radius, 2.0 * thin)
+
+
+def select_fin_groups(
+    groups: list[list[int]],
+    airframe_radius: float,
+    fin_points: list[np.ndarray] | None = None,
+) -> tuple[list[list[int]], list[list[int]], list[str]]:
+    """Decide which protruding face groups are fins.
+
+    With ``fin_points`` (aligned coordinates, CAD units) the group nearest
+    each point is a fin and nothing else is. Without them a group is a fin
+    when it is shaped like one (:func:`is_fin_shaped`).
+
+    Returns fins, other appendages, and notes.
+    """
+    notes: list[str] = []
+    if not groups:
+        return [], [], notes
+    if fin_points:
+        chosen: set[int] = set()
+        for point in fin_points:
+            best = min(
+                range(len(groups)),
+                key=lambda index: _group_distance(groups[index], np.asarray(point, float)),
+            )
+            chosen.add(best)
+        fins = [groups[index] for index in sorted(chosen)]
+        others = [group for index, group in enumerate(groups) if index not in chosen]
+        notes.append(
+            f"{len(fins)} fin(s) taken from the {len(fin_points)} fin point(s) given"
+        )
+        return fins, others, notes
+    fins, others = [], []
+    for group in groups:
+        (fins if is_fin_shaped(face_group_shape(group), airframe_radius) else others).append(group)
+    if others:
+        notes.append(
+            f"{len(others)} protruding part(s) are not shaped like fins (legs, "
+            "rail buttons, pods) and stay with the body marker"
+        )
+    return fins, others, notes
+
+
+def _group_distance(group: list[int], point: np.ndarray) -> float:
+    """Shortest distance from a point to any face of a group."""
+    occ = gmsh.model.occ
+    probe = occ.addPoint(*(float(v) for v in point))
+    occ.synchronize()
+    try:
+        best = math.inf
+        for tag in group:
+            try:
+                best = min(best, float(occ.getDistance(0, probe, 2, tag)[0]))
+            except Exception:  # pragma: no cover - fall back to the centre
+                best = min(
+                    best,
+                    float(np.linalg.norm(np.asarray(occ.getCenterOfMass(2, tag)) - point)),
+                )
+        return best
+    finally:
+        occ.remove([(0, probe)])
+        occ.synchronize()
+
+
+def fin_azimuth_deg(centroid_solver: np.ndarray) -> float:
+    """Azimuth of a point about the rocket axis, rocket frame, 0-360 deg.
+
+    Rocket X is solver Z and rocket Y is solver Y; the angle runs from rocket
+    +X towards +Y, counter-clockwise seen from the nose.
+    """
+    x_rocket, y_rocket = float(centroid_solver[2]), float(centroid_solver[1])
+    angle = round(math.degrees(math.atan2(y_rocket, x_rocket)) % 360.0, 6)
+    # A fin on +X must not come out at 359.999999 and be numbered last.
+    return 0.0 if angle >= 360.0 - 1e-6 else angle
+
+
+def surface_centroid(points: np.ndarray, triangles: np.ndarray) -> tuple[np.ndarray, float]:
+    """Area centroid and area of a triangulated surface."""
+    if len(triangles) == 0:
+        return np.zeros(3), 0.0
+    a, b, c = (points[triangles[:, k]] for k in range(3))
+    areas = 0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1)
+    total = float(areas.sum())
+    if total <= 0.0:
+        return points[triangles].reshape(-1, 3).mean(axis=0), 0.0
+    return ((a + b + c) / 3.0 * areas[:, None]).sum(axis=0) / total, total
 
 
 # ---------------------------------------------------------------------------
@@ -929,12 +1388,14 @@ def tessellate_geometry(
         healing = _import_and_heal(step_path, False, geometry.heal_tolerance_m / scale)
 
         volumes = [tag for _, tag in gmsh.model.getEntities(3)]
-        _apply_alignment(
+        transform = _apply_alignment_tracked(
             [(3, tag) for tag in volumes],
             geometry.resolved_nose_vector(),
             tuple(geometry.reference_origin),
             _pitch_vector(geometry),
         )
+        # The preview shows the fins as they will be meshed: turned.
+        _deflect_and_fuse(geometry, transform, healing, report)
 
         cad_metrics = _measure_geometry(
             [tag for _, tag in gmsh.model.getEntities(3)]
@@ -1068,6 +1529,12 @@ def generate_mesh(
     mesh: SU2Mesh = best["mesh"]
     with _timed(notify, "writing SU2 mesh"):
         mesh.write(output_path)
+    fin_markers = best.get("fin_markers", [])
+    write_mesh_info(
+        output_path,
+        fin_markers,
+        {info.name: info.deflection_deg for info in fin_markers},
+    )
 
     metrics: GeometryMetrics = best["metrics"]
     prisms: PrismLayerResult = best["prisms"]
@@ -1106,6 +1573,8 @@ def generate_mesh(
         poor_prism_count=best.get("poor_prisms", 0),
         targeting_iterations=attempts,
         wall_time_s=time.perf_counter() - started,
+        fin_markers=fin_markers,
+        notes=list(best["healing"].notes) + list(best.get("prism_warnings", [])),
     )
 
 
@@ -1130,6 +1599,10 @@ class SurfaceStage:
 
     Everything in it is in metres; nothing in it refers to a Gmsh entity, so
     the session can close before the prism stack is built.
+
+    ``wall_triangles`` are ordered marker by marker as ``marker_counts``
+    lists them -- the body first, then the fins by azimuth -- because the
+    markers are cut from the array by count alone.
     """
 
     wall_points: np.ndarray
@@ -1139,6 +1612,8 @@ class SurfaceStage:
     metrics: GeometryMetrics
     airframe_radius: float
     healing: HealingReport
+    marker_counts: list[tuple[str, int]] = field(default_factory=list)
+    fin_markers: list = field(default_factory=list)
 
 
 def _split_closed_faces(volumes: list[int], report: HealingReport) -> bool:
@@ -1217,7 +1692,179 @@ def _split_closed_faces(volumes: list[int], report: HealingReport) -> bool:
         f"the body was cut along two axial planes into {len(pieces)} pieces, "
         "because a face that closes on itself could not be meshed as imported"
     )
+    # The two axial planes only open the faces that wrap the rocket's own
+    # axis. A landing leg, a launch-lug tube or a torus fillet wraps an axis
+    # of its own and stays closed; each gets a cut through its own axis.
+    extra = _split_remaining_closed_faces(low, high, report)
+    if extra:
+        _check_extent_unchanged(low + pad, high - pad, span)
+    _drop_free_surfaces()
     return True
+
+
+def closed_faces(volumes: list[int]) -> list[int]:
+    """Wall faces that close on themselves: some edge bounds them twice.
+
+    That repeated edge is the seam of a periodic face -- a cylinder, cone,
+    torus, sphere or closed B-spline -- which is exactly what Gmsh's
+    periodic-surface path chokes on.
+    """
+    found = []
+    for tag in _wall_surface_tags(volumes):
+        curves = [abs(int(c)) for _, c in gmsh.model.getBoundary([(2, tag)], oriented=True, combined=False)]
+        if len(curves) != len(set(curves)):
+            found.append(tag)
+    return found
+
+
+def closed_face_axis(tag: int) -> tuple[np.ndarray, np.ndarray] | None:
+    """The axis a closed face wraps: a point on it and its direction.
+
+    Samples the face along its periodic parameter at mid-height and fits a
+    circle; the circle's centre and normal are the axis. None when the
+    samples are not a circle (a closed face that is not a surface of
+    revolution), which is left uncut rather than cut somewhere arbitrary.
+    """
+    try:
+        low, high = gmsh.model.getParametrizationBounds(2, tag)
+    except Exception:  # pragma: no cover - not parametrisable
+        return None
+    low, high = np.asarray(low, float), np.asarray(high, float)
+    mid = 0.5 * (low + high)
+
+    def value(u: float, v: float) -> np.ndarray:
+        return np.asarray(gmsh.model.getValue(2, tag, [u, v]), dtype=float)
+
+    periodic = None
+    for index in (0, 1):
+        a, b = mid.copy(), mid.copy()
+        a[index], b[index] = low[index], high[index]
+        span = np.linalg.norm(value(*mid) - value(*a)) + 1e-30
+        if np.linalg.norm(value(*a) - value(*b)) < 1e-6 * span:
+            periodic = index
+            break
+    if periodic is None:
+        return None
+    samples = []
+    for t in np.linspace(low[periodic], high[periodic], 13)[:-1]:
+        uv = mid.copy()
+        uv[periodic] = t
+        samples.append(value(*uv))
+    samples = np.asarray(samples)
+    centre = samples.mean(axis=0)
+    _, _, vt = np.linalg.svd(samples - centre)
+    normal = vt[2]
+    e1, e2 = vt[0], vt[1]
+    xy = np.column_stack([(samples - centre) @ e1, (samples - centre) @ e2])
+    # Algebraic circle fit: x^2 + y^2 + D x + E y + F = 0.
+    matrix = np.column_stack([xy, np.ones(len(xy))])
+    rhs = -(xy ** 2).sum(axis=1)
+    (d, e, f), *_ = np.linalg.lstsq(matrix, rhs, rcond=None)
+    cx, cy = -0.5 * d, -0.5 * e
+    radius_sq = cx * cx + cy * cy - f
+    if radius_sq <= 0.0:
+        return None
+    radii = np.linalg.norm(xy - [cx, cy], axis=1)
+    if radii.std() > 0.05 * radii.mean():
+        return None
+    return centre + cx * e1 + cy * e2, normal / np.linalg.norm(normal)
+
+
+def _cut_plane_through(point: np.ndarray, axis: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+    """A plane containing a face's axis, through the rocket axis if it can.
+
+    Cutting a leg along the plane that also holds the rocket axis meets the
+    body tube square on, as the two standard axial cuts do, instead of
+    grazing it and leaving slivers. None for a face already around the
+    rocket's own axis, which the standard cuts open.
+    """
+    x_axis = np.array([1.0, 0.0, 0.0])
+    radial = np.array([0.0, point[1], point[2]])
+    across = np.cross(axis, x_axis)
+    if np.linalg.norm(across) < 1.0e-3:  # parallel to the rocket axis
+        if np.linalg.norm(radial) < 1.0e-9 * (1.0 + np.linalg.norm(point)):
+            return None
+        normal = np.cross(x_axis, radial)
+    else:
+        normal = across
+    return point, normal / np.linalg.norm(normal)
+
+
+def _split_remaining_closed_faces(low: np.ndarray, high: np.ndarray, report: HealingReport) -> int:
+    """Cut every remaining closed wall face through its own axis."""
+    occ = gmsh.model.occ
+    volumes = [tag for _, tag in gmsh.model.getEntities(3)]
+    planes: list[tuple[np.ndarray, np.ndarray]] = []
+    size = float(np.max(high - low))
+    for tag in closed_faces(volumes):
+        axis = closed_face_axis(tag)
+        if axis is None:
+            continue
+        plane = _cut_plane_through(*axis)
+        if plane is None:
+            continue
+        point, normal = plane
+        duplicate = any(
+            abs(float(normal @ other_normal)) > 0.9999
+            and abs(float(other_normal @ (point - other_point))) < 1e-6 * size
+            for other_point, other_normal in planes
+        )
+        if not duplicate:
+            planes.append(plane)
+    if not planes:
+        return 0
+    cutters = []
+    for point, normal in planes:
+        # Two in-plane directions, and a square spanning the whole model.
+        helper = np.array([1.0, 0.0, 0.0]) if abs(normal[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+        e1 = np.cross(normal, helper)
+        e1 /= np.linalg.norm(e1)
+        e2 = np.cross(normal, e1)
+        corners = [point + size * (sx * e1 + sy * e2) for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+        tags = [occ.addPoint(*(float(v) for v in corner)) for corner in corners]
+        lines = [occ.addLine(tags[i], tags[(i + 1) % 4]) for i in range(4)]
+        cutters.append((2, occ.addPlaneSurface([occ.addCurveLoop(lines)])))
+    occ.synchronize()
+    try:
+        occ.fragment([(3, tag) for tag in volumes], cutters)
+        occ.synchronize()
+    except Exception as error:
+        report.notes.append(f"could not cut the remaining closed faces: {error}")
+        return 0
+    report.notes.append(
+        f"{len(planes)} further closed face(s) (legs, tubes, fillets) were cut "
+        "through their own axes"
+    )
+    return len(planes)
+
+
+def _check_extent_unchanged(low: np.ndarray, high: np.ndarray, span: np.ndarray) -> None:
+    """Refuse a cut that changed what the body occupies."""
+    pieces = [tag for _, tag in gmsh.model.getEntities(3)]
+    after = np.asarray(
+        [gmsh.model.getBoundingBox(3, tag) for tag in pieces], dtype=float
+    ).reshape(-1, 6)
+    grown = np.concatenate([after[:, :3].min(axis=0), after[:, 3:].max(axis=0)])
+    original = np.concatenate([low, high])
+    if not np.allclose(grown, original, rtol=0.0, atol=1.0e-3 * float(np.max(span))):
+        raise MeshPipelineError(
+            "cutting the closed faces changed the body's extent, from "
+            f"{np.round(original, 6).tolist()} to {np.round(grown, 6).tolist()}. "
+            "The CAD kernel dropped part of the geometry instead of dividing "
+            "it, so no mesh is built from it."
+        )
+
+
+def _drop_free_surfaces() -> None:
+    """Remove the parts of the cutting planes that lie outside the body."""
+    free = [
+        (2, tag)
+        for _, tag in gmsh.model.getEntities(2)
+        if len(gmsh.model.getAdjacencies(2, tag)[0]) == 0
+    ]
+    if free:
+        gmsh.model.occ.remove(free, recursive=True)
+        gmsh.model.occ.synchronize()
 
 
 def _build_surface_mesh(
@@ -1233,6 +1880,8 @@ def _build_surface_mesh(
     it refuses a body that meshes without complaint in the units it was drawn
     in. Scaling a node array has neither failure mode.
     """
+    from core.frames import to_solver
+
     geometry = request.geometry
     step_path = Path(geometry.step_file_path)
     scale = geometry.scale_to_meters
@@ -1250,12 +1899,15 @@ def _build_surface_mesh(
             )
 
         body_volumes = [tag for _, tag in gmsh.model.getEntities(3)]
-        _apply_alignment(
+        transform = _apply_alignment_tracked(
             [(3, tag) for tag in body_volumes],
             geometry.resolved_nose_vector(),
             tuple(geometry.reference_origin),
             _pitch_vector(geometry),
         )
+
+        with _timed(notify, "preparing solids (fin deflection, fusing)"):
+            turned = _deflect_and_fuse(geometry, transform, healing, notify)
 
         if split:
             with _timed(notify, "splitting closed faces along the body axis"):
@@ -1268,17 +1920,29 @@ def _build_surface_mesh(
         metrics = cad_metrics.scaled(scale)
 
         wall_tags = _wall_surface_tags(body_volumes)
-        airframe_tags, fin_tags, cad_airframe_radius = classify_wall_surfaces(
+        airframe_tags, candidate_tags, cad_airframe_radius = classify_wall_surfaces(
             wall_tags
         )
         if _is_fin(geometry):
             # A fin on its own is all "fin"; splitting its faces by distance
             # from an axis it does not have would be meaningless.
-            airframe_tags, fin_tags = list(wall_tags), []
+            airframe_tags, candidate_tags = list(wall_tags), []
+        fin_points = [
+            np.asarray(to_solver(point), dtype=float) / scale for point in geometry.fin_points
+        ]
+        fin_groups, appendages, group_notes = select_fin_groups(
+            connected_face_groups(candidate_tags), cad_airframe_radius, fin_points
+        )
+        for note in group_notes:
+            notify(note)
+            healing.notes.append(note)
+        airframe_tags = sorted(airframe_tags + [tag for group in appendages for tag in group])
+        fin_tags = [tag for group in fin_groups for tag in group]
         airframe_radius = cad_airframe_radius * scale
         notify(
-            f"classified {len(airframe_tags)} airframe and {len(fin_tags)} fin "
-            f"faces (airframe radius {airframe_radius * 1000:.1f} mm)"
+            f"classified {len(airframe_tags)} airframe faces and {len(fin_groups)} "
+            f"fins of {len(fin_tags)} faces (airframe radius "
+            f"{airframe_radius * 1000:.1f} mm)"
         )
 
         # Sizing fields live in the model's coordinates, so they are built
@@ -1288,21 +1952,54 @@ def _build_surface_mesh(
         )
 
         with _timed(notify, "generating surface mesh"):
-            gmsh.model.mesh.generate(2)
+            _generate_surface_mesh(wall_tags, healing, notify, split)
 
         points, _, per_surface = extract_triangulation(wall_tags)
-        # Airframe first, then fins: the markers are cut from this array by
-        # count alone, so the order is the tagging. Concatenating in CAD face
-        # order -- body and fin faces interleaved -- put thousands of body
-        # triangles in WALL_FINS and fin triangles in WALL_ROCKET.
-        ordered = [
-            per_surface[tag]
-            for tag in (*airframe_tags, *fin_tags)
-            if tag in per_surface
-        ]
-        all_triangles = (
-            np.concatenate(ordered) if ordered else np.empty((0, 3), dtype=np.int64)
+
+        def triangles_of(tags: list[int]) -> np.ndarray:
+            blocks = [per_surface[tag] for tag in tags if tag in per_surface]
+            return np.concatenate(blocks) if blocks else np.empty((0, 3), dtype=np.int64)
+
+        # Body first, then one block per fin: the markers are cut from this
+        # array by count alone, so the order is the tagging. Concatenating in
+        # CAD face order -- body and fin faces interleaved -- once put
+        # thousands of body triangles in the fin marker.
+        mixed_tags = [
+            tag
+            for tag in airframe_tags
+            if _is_mixed_body_face(gmsh.model.getBoundingBox(2, tag), cad_airframe_radius)
+        ] if fin_groups else []
+        body_triangles = triangles_of([tag for tag in airframe_tags if tag not in mixed_tags])
+        fin_blocks = [triangles_of(group) for group in fin_groups]
+        mixed_body, fin_blocks = _hand_fin_ends_to_fins(
+            points, triangles_of(mixed_tags), fin_blocks, cad_airframe_radius
         )
+        if len(mixed_body):
+            body_triangles = np.concatenate([body_triangles, mixed_body])
+        all_points_m = points * scale
+        layout = []
+        for block in fin_blocks:
+            centroid, area = surface_centroid(all_points_m, block)
+            layout.append((fin_azimuth_deg(centroid), centroid, area, block))
+        layout.sort(key=lambda item: item[0])
+
+        fin_markers = []
+        for index, (azimuth, centroid, area, block) in enumerate(layout, start=1):
+            fin_markers.append(
+                FinMarkerInfo(
+                    name=fin_marker_name(index),
+                    azimuth_deg=azimuth,
+                    centroid_rocket_m=to_rocket(centroid),
+                    area_m2=area,
+                    triangle_count=len(block),
+                    deflection_deg=_deflection_of(centroid, turned),
+                )
+            )
+
+        ordered = [body_triangles] + [item[3] for item in layout]
+        all_triangles = np.concatenate([block for block in ordered if len(block)]) if any(
+            len(block) for block in ordered
+        ) else np.empty((0, 3), dtype=np.int64)
         if all_triangles.size == 0:
             raise MeshPipelineError("surface meshing produced no wall triangles")
         notify(f"surface mesh has {len(all_triangles)} wall triangles")
@@ -1313,20 +2010,165 @@ def _build_surface_mesh(
         if scale != 1.0:
             wall_points = wall_points * scale
 
-        # Which compacted triangles belong to fins, for marker tagging.
-        fin_triangle_count = sum(
-            len(per_surface[tag]) for tag in fin_tags if tag in per_surface
-        )
+        marker_counts = [(MARKER_WALL_ROCKET, len(body_triangles))] + [
+            (info.name, info.triangle_count) for info in fin_markers
+        ]
+        fin_triangle_count = sum(info.triangle_count for info in fin_markers)
 
     return SurfaceStage(
         wall_points=wall_points,
         wall_triangles=wall_triangles,
-        airframe_triangle_count=len(all_triangles) - fin_triangle_count,
+        airframe_triangle_count=len(body_triangles),
         fin_triangle_count=fin_triangle_count,
         metrics=metrics,
         airframe_radius=airframe_radius,
         healing=healing,
+        marker_counts=marker_counts,
+        fin_markers=fin_markers,
     )
+
+
+def _is_mixed_body_face(box, airframe_radius: float) -> bool:
+    """A face wrapping the axis that also reaches out to the fin tips."""
+    reach = max(abs(v) for v in (box[1], box[2], box[4], box[5]))
+    return _bbox_wraps_axis(box, airframe_radius) and (
+        reach > DEFAULT_FIN_RADIUS_RATIO * airframe_radius
+    )
+
+
+def _hand_fin_ends_to_fins(
+    points: np.ndarray,
+    body_triangles: np.ndarray,
+    fin_blocks: list[np.ndarray],
+    airframe_radius: float,
+) -> tuple[np.ndarray, list[np.ndarray]]:
+    """Give the fin-tip part of a body face back to the fins.
+
+    A fin whose trailing edge is flush with the base has its aft face united
+    with the base disk into one OpenCASCADE face, which wraps the axis and so
+    is classified as body. Its triangles beyond the tube radius are fin
+    surface, though: each goes to the fin at the same azimuth, so no fin
+    surface ends up in the body marker and no base drag in a fin's.
+    """
+    if not fin_blocks or not len(body_triangles):
+        return body_triangles, fin_blocks
+    centres = points[body_triangles].mean(axis=1)
+    radius = np.hypot(centres[:, 1], centres[:, 2])
+    outside = radius > 1.02 * airframe_radius
+    if not np.any(outside):
+        return body_triangles, fin_blocks
+    fin_angles = []
+    for block in fin_blocks:
+        centre = points[block].reshape(-1, 3).mean(axis=0)
+        fin_angles.append(math.atan2(centre[1], centre[2]))
+    angles = np.arctan2(centres[outside, 1], centres[outside, 2])
+    gaps = np.abs(
+        (angles[:, None] - np.asarray(fin_angles)[None, :] + np.pi) % (2.0 * np.pi) - np.pi
+    )
+    owner = np.argmin(gaps, axis=1)
+    moved = body_triangles[outside]
+    fin_blocks = [
+        np.concatenate([block, moved[owner == index]]) if np.any(owner == index) else block
+        for index, block in enumerate(fin_blocks)
+    ]
+    return body_triangles[~outside], fin_blocks
+
+
+def _deflection_of(centroid_solver: np.ndarray, turned: list[DeflectedFin]) -> float:
+    """The deflection of the turned fin whose hinge passes nearest a centroid."""
+    azimuth = fin_azimuth_deg(centroid_solver)
+    for fin in turned:
+        radial = fin.direction if np.hypot(fin.direction[1], fin.direction[2]) > 0.5 else fin.point
+        gap = abs((fin_azimuth_deg(radial) - azimuth + 180.0) % 360.0 - 180.0)
+        if gap < 30.0:
+            return fin.angle_deg
+    return 0.0
+
+
+def _generate_surface_mesh(
+    wall_tags: list[int], report: HealingReport, notify: callable, split: bool
+) -> None:
+    """Surface-mesh the model, repairing only the faces that refuse.
+
+    A failure is first narrowed down to the faces that cause it by meshing
+    the faces one at a time. Those -- and only those -- are retried with the
+    MeshAdapt algorithm, which parametrises a periodic face differently from
+    the default and often meshes what the default rejects; and, once the
+    body has been split already, with OpenCASCADE healing of just that face.
+    A failure that survives all that is reported with the face's tag and
+    type rather than as Gmsh's bare message.
+    """
+    try:
+        gmsh.model.mesh.generate(2)
+        return
+    except Exception as error:
+        first_error = error
+    failing = _failing_faces(wall_tags)
+    if not failing:
+        raise first_error
+    notify(
+        f"{len(failing)} face(s) would not mesh ("
+        + ", ".join(f"{tag}: {gmsh.model.getType(2, tag)}" for tag in failing[:6])
+        + ") -- retrying them with the MeshAdapt algorithm"
+    )
+    for tag in failing:
+        gmsh.model.mesh.setAlgorithm(2, tag, 1)
+    gmsh.model.mesh.clear()
+    try:
+        gmsh.model.mesh.generate(2)
+        report.notes.append(
+            f"{len(failing)} face(s) were meshed with MeshAdapt after the "
+            "default algorithm failed on them"
+        )
+        return
+    except Exception:
+        pass
+    if not split:
+        # The caller splits the body along its axes and tries again; that
+        # cures most of these and must get its chance first.
+        raise first_error
+    try:
+        gmsh.model.occ.healShapes(
+            dimTags=[(2, tag) for tag in failing],
+            tolerance=gmsh.option.getNumber("Geometry.Tolerance"),
+            fixDegenerated=True,
+            fixSmallEdges=True,
+            fixSmallFaces=True,
+            sewFaces=False,
+        )
+        gmsh.model.occ.synchronize()
+        gmsh.model.mesh.clear()
+        gmsh.model.mesh.generate(2)
+        report.notes.append(f"{len(failing)} face(s) healed individually before meshing")
+        return
+    except Exception:
+        pass
+    raise MeshPipelineError(
+        "surface meshing failed on "
+        + ", ".join(f"face {tag} ({gmsh.model.getType(2, tag)})" for tag in failing[:6])
+        + f" even after splitting closed faces, MeshAdapt and healing: {first_error}"
+    ) from first_error
+
+
+def _failing_faces(face_tags: list[int]) -> list[int]:
+    """The faces that fail to mesh on their own."""
+    failing = []
+    everything = gmsh.model.getEntities()
+    try:
+        gmsh.option.setNumber("Mesh.MeshOnlyVisible", 1)
+        for tag in face_tags:
+            gmsh.model.mesh.clear()
+            gmsh.model.setVisibility(everything, 0)
+            gmsh.model.setVisibility([(2, tag)], 1, recursive=True)
+            try:
+                gmsh.model.mesh.generate(2)
+            except Exception:
+                failing.append(tag)
+    finally:
+        gmsh.option.setNumber("Mesh.MeshOnlyVisible", 0)
+        gmsh.model.setVisibility(everything, 1)
+        gmsh.model.mesh.clear()
+    return failing
 
 
 def _mesh_once(
@@ -1403,6 +2245,7 @@ def _mesh_once(
         shell_indices=shell_indices,
         airframe_triangle_count=airframe_triangle_count,
         fin_triangle_count=fin_triangle_count,
+        marker_counts=stage.marker_counts or None,
     )
 
     return {
@@ -1416,6 +2259,8 @@ def _mesh_once(
         "min_quality": min_quality,
         "poor_prisms": poor_prisms,
         "split": split,
+        "fin_markers": list(stage.fin_markers),
+        "prism_warnings": list(prisms.warnings),
     }
 
 
@@ -1435,7 +2280,7 @@ def _first_layer_height(request: MeshRequest, metrics: GeometryMetrics) -> float
 
 
 # Tetgen's wording when the surface handed to it crosses itself.
-_SHELL_INTERSECTION_FAILURES = ("intersect", "plc error")
+_SHELL_INTERSECTION_FAILURES = ("intersect", "plc error", "overlapping facets")
 
 # Fewest prism layers the farfield fallback will go down to.
 _MIN_FALLBACK_LAYERS = 3
@@ -1637,8 +2482,14 @@ def _assemble(
     shell_indices: np.ndarray,
     airframe_triangle_count: int,
     fin_triangle_count: int,
+    marker_counts: list[tuple[str, int]] | None = None,
 ) -> tuple[SU2Mesh, float]:
-    """Stitch prisms and tetrahedra into one tagged SU2 mesh."""
+    """Stitch prisms and tetrahedra into one tagged SU2 mesh.
+
+    ``marker_counts`` names the consecutive blocks of wall triangles -- the
+    body, then each fin. Without it the legacy split into WALL_ROCKET and a
+    single WALL_FINS is written.
+    """
     merged_points, mappings = merge_nodes([prisms.points, tet_points])
     prism_map, tet_map = mappings
 
@@ -1663,7 +2514,13 @@ def _assemble(
     # Wall markers come from the original wall triangulation, which occupies
     # the first node block of the prism stack.
     wall = prism_map[prisms.wall_triangles]
-    if fin_triangle_count and airframe_triangle_count:
+    if marker_counts and sum(count for _, count in marker_counts) == len(wall):
+        offset = 0
+        for name, count in marker_counts:
+            if count:
+                mesh.add_marker(name, VTK_TRIANGLE, wall[offset : offset + count])
+            offset += count
+    elif fin_triangle_count and airframe_triangle_count:
         mesh.add_marker(MARKER_WALL_ROCKET, VTK_TRIANGLE, wall[:airframe_triangle_count])
         mesh.add_marker(MARKER_WALL_FINS, VTK_TRIANGLE, wall[airframe_triangle_count:])
     else:

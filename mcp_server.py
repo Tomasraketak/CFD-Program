@@ -42,6 +42,7 @@ from core.models import (
     ConvectiveScheme,
     DomainParams,
     DomainShape,
+    FinDeflection,
     FlowParams,
     GeometryParams,
     HingeAxis,
@@ -217,12 +218,33 @@ def reset_orientation_confirmations() -> None:
 def _geometry_key(geometry: GeometryParams) -> list[Any]:
     """What about a geometry decides how the air meets it."""
     pitch = _pitch_or_none(geometry)
-    return [
+    key: list[Any] = [
         str(Path(geometry.step_file_path).expanduser().resolve()),
         [round(float(v), 4) for v in geometry.resolved_nose_vector()],
         pitch,
         geometry.body_kind.value,
     ]
+    # A deflected fin is a different geometry: a mesh of the undeflected
+    # rocket must never be reused for it, nor an approval of one stand in
+    # for the other. Appended only when present, so the keys of every
+    # existing mesh stay what they were.
+    if geometry.fin_deflections:
+        key.append(
+            [
+                [
+                    item.name,
+                    round(float(item.angle_deg), 3),
+                    [round(float(v), 5) for v in item.hinge.point],
+                    [round(float(v), 4) for v in item.hinge.unit_direction()],
+                    item.hinge.frame.value,
+                    item.solid_index,
+                ]
+                for item in geometry.fin_deflections
+            ]
+        )
+    if geometry.fin_points:
+        key.append([[round(float(v), 4) for v in point] for point in geometry.fin_points])
+    return key
 
 
 def _pitch_or_none(geometry: GeometryParams) -> list[float] | None:
@@ -303,6 +325,9 @@ def _resolve_geometry(
     scale_to_meters: float | None,
     body_kind: str | None,
     pitch_axis: str | None,
+    fin_deflections: list[dict[str, Any]] | None = None,
+    fin_points: list[list[float]] | None = None,
+    fuse_solids: bool = True,
 ) -> dict[str, Any]:
     """Work out file, scale, nose, body kind and tilt axis as meshing will.
 
@@ -406,6 +431,9 @@ def _resolve_geometry(
             scale_to_meters=scale_to_meters,
             body_kind=BodyKind(body_kind),
             pitch_axis=AxisDirection(pitch_axis) if pitch_axis else None,
+            fin_deflections=_fin_deflections(fin_deflections),
+            fin_points=fin_points or [],
+            fuse_solids=fuse_solids,
         )
     except Exception as error:
         return {"error": _error(f"invalid parameters: {error}")}
@@ -420,6 +448,31 @@ def _resolve_geometry(
         "body_kind": body_kind,
         "pitch_axis": geometry.pitch_axis.value if geometry.pitch_axis else None,
     }
+
+
+def _fin_deflections(items: list[dict[str, Any]] | None) -> list[FinDeflection]:
+    """Fin deflections from tool arguments, hinges in the rocket frame by default.
+
+    Each item: {"name", "point", "direction", "angle_deg", "frame"
+    ('rocket', 'solver' or 'cad'), "solid_index" (optional)}; a nested
+    {"hinge": {...}} is accepted too.
+    """
+    deflections = []
+    for index, item in enumerate(items or []):
+        hinge = dict(item.get("hinge") or {})
+        for key in ("name", "point", "direction", "frame"):
+            if key in item and key not in hinge:
+                hinge[key] = item[key]
+        hinge.setdefault("name", f"fin_{index + 1}")
+        hinge.setdefault("frame", Frame.ROCKET.value)
+        deflections.append(
+            FinDeflection(
+                hinge=HingeAxis(**hinge),
+                angle_deg=float(item.get("angle_deg", 0.0)),
+                solid_index=item.get("solid_index"),
+            )
+        )
+    return deflections
 
 
 @server.tool(
@@ -452,6 +505,9 @@ def set_geometry_and_mesh(
     max_targeting_iterations: int = 4,
     body_kind: str | None = None,
     pitch_axis: str | None = None,
+    fin_deflections: list[dict[str, Any]] | None = None,
+    fin_points: list[list[float]] | None = None,
+    fuse_solids: bool = True,
 ) -> dict[str, Any]:
     """Prepare a solver-ready mesh from a CAD file.
 
@@ -506,10 +562,35 @@ def set_geometry_and_mesh(
         e.g. '+Z' for a fin whose span runs along Z. It must be across the
         flow. Omit it: a fin tilts about its span, a rocket keeps the
         orientation that follows from its nose.
+    fin_deflections:
+        All-moving fins to turn before meshing, each {"name": "fin_up",
+        "point": [x, y, z], "direction": [u, v, w], "angle_deg": 5,
+        "frame": "rocket", "solid_index": null}. The point and direction
+        describe the fin's hinge axis, in the rocket frame (metres, nose
+        along +Z, origin at the nose tip) unless frame is 'cad' (STEP
+        coordinates). Positive angle_deg turns the fin right-handed about
+        the axis pointing OUT of the body: the fin on +Y then pushes the
+        rocket towards +X, the fin on +X towards -Y. Each fin must be its
+        own solid in the STEP file; solid_index (0-based, file order) picks
+        it, null takes the solid nearest the axis. The solids are fused into
+        one body afterwards.
+    fin_points:
+        Optional points [x, y, z] in the rocket frame, one on each fin, to
+        say which protruding parts are fins. Without them fins are
+        recognised by shape (thin plates in a plane through the rocket
+        axis); legs and rail buttons stay with the body.
+    fuse_solids:
+        Fuse a file of several solids (body and fins exported separately)
+        into one body. Default true.
+
+    The reply lists fin_markers: WALL_FIN_1..N numbered by azimuth from
+    rocket +X counter-clockwise seen from the nose, each with its azimuth
+    and deflection. Use those names as hinge markers.
     """
     resolved = _resolve_geometry(
         step_file_path, nose_vector, nose_direction, reference_origin,
         scale_to_meters, body_kind, pitch_axis,
+        fin_deflections, fin_points, fuse_solids,
     )
     if "error" in resolved:
         return resolved["error"]
@@ -587,6 +668,7 @@ def set_geometry_and_mesh(
             "geometry_key": _geometry_key(geometry),
             # The mesher put the nose tip at the origin (see _apply_alignment).
             "nose_at_origin": not any(geometry.reference_origin),
+            "fin_markers": [info.model_dump() for info in result.fin_markers],
         },
     )
     store.write_json(record.record_id, "mesh_request.json", request)
@@ -616,6 +698,16 @@ def set_geometry_and_mesh(
         poor_prism_count=result.poor_prism_count,
         targeting_iterations=result.targeting_iterations,
         wall_time_s=result.wall_time_s,
+        fin_markers=[
+            {
+                "marker": info.name,
+                "azimuth_deg": info.azimuth_deg,
+                "centroid_rocket_m": info.centroid_rocket_m,
+                "deflection_deg": info.deflection_deg,
+            }
+            for info in result.fin_markers
+        ],
+        notes=result.notes,
     )
 
 
@@ -651,15 +743,18 @@ def preview_orientation(
     aoa_deg: float = 0.0,
     sideslip_deg: float = 0.0,
     pivot_height_m: float = 0.0,
+    fin_deflections: list[dict[str, Any]] | None = None,
+    fin_points: list[list[float]] | None = None,
 ) -> dict[str, Any]:
     """Show the operator how the air will meet the model, before any solve.
 
     Parameters
     ----------
     step_file_path, nose_vector, nose_direction, reference_origin,
-    scale_to_meters, body_kind, pitch_axis:
+    scale_to_meters, body_kind, pitch_axis, fin_deflections, fin_points:
         As for set_geometry_and_mesh; leave them out to use the loaded file
-        and what the shape says.
+        and what the shape says. Pass the same fin_deflections you will mesh
+        with: a deflected rocket is a different setup to approve.
     mesh_id:
         Preview the geometry an existing mesh was built from instead.
     aoa_deg, sideslip_deg:
@@ -691,7 +786,7 @@ def preview_orientation(
     else:
         resolved = _resolve_geometry(
             step_file_path, nose_vector, nose_direction, reference_origin,
-            scale_to_meters, body_kind, pitch_axis,
+            scale_to_meters, body_kind, pitch_axis, fin_deflections, fin_points,
         )
         if "error" in resolved:
             return resolved["error"]
@@ -810,6 +905,50 @@ def _hinge_axes(hinge_axes: list[dict[str, Any]] | None) -> list[HingeAxis]:
 
 
 
+def _finite_or_none(value: Any) -> Any:
+    """NaN means 'not defined'; JSON says that with null."""
+    try:
+        return value if math.isfinite(float(value)) else None
+    except (TypeError, ValueError):
+        return value
+
+
+def _aero_extras(result: Any) -> dict[str, Any]:
+    """Moments, per-surface loads and the rest of the moment-related output."""
+    extras: dict[str, Any] = {
+        "moment_reference_rocket_m": result.moment_reference_rocket_m,
+        "moment_rocket_nm": {
+            "mx_yaw": result.moment_rocket_nm[0],
+            "my_pitch": result.moment_rocket_nm[1],
+            "mz_roll": result.moment_rocket_nm[2],
+        },
+        "static_margin_cal": _finite_or_none(result.static_margin_cal),
+        "per_marker": [
+            {
+                "marker": loads.marker,
+                "force_rocket_n": loads.force_rocket_n,
+                "moment_rocket_nm": loads.moment_rocket_nm,
+                "azimuth_deg": loads.azimuth_deg,
+            }
+            for loads in result.per_marker
+        ],
+        "fin_deflections_deg": result.fin_deflections_deg,
+    }
+    if result.cg_rocket_m is not None:
+        extras["cg_rocket_m"] = result.cg_rocket_m
+    if result.control_increment is not None:
+        increment = result.control_increment.model_dump()
+        increment["point_of_action_rocket_m"] = [
+            _finite_or_none(v) for v in increment["point_of_action_rocket_m"]
+        ]
+        extras["control_increment"] = increment
+    if result.averaged_iterations:
+        extras["averaged_over_iterations"] = result.averaged_iterations
+        extras["oscillation_amplitude"] = result.oscillation_amplitude
+        extras["cp_mean_drift_m"] = _finite_or_none(result.cp_mean_drift_m)
+    return extras
+
+
 def _pivot_origin(
     moment_origin: list[float] | None, pivot_height_m: float | None
 ) -> list[float] | None:
@@ -857,6 +996,8 @@ def run_aerodynamic_simulation(
     cfl_growth: float | None = None,
     cfl_max: float | None = None,
     convective_scheme: str | None = None,
+    cg_rocket_m: list[float] | None = None,
+    averaging_window_iterations: int = 0,
 ) -> dict[str, Any]:
     """Execute one aerodynamic simulation point.
 
@@ -875,10 +1016,23 @@ def run_aerodynamic_simulation(
         Geopotential altitude for the standard atmosphere.
     hinge_axes:
         Fin hinge definitions, each {"name": str, "point": [x,y,z],
-        "direction": [u,v,w], "frame": "rocket"}, in the rocket frame (nose
-        along +Z, origin at the nose tip) unless "frame" is "solver". The
-        reported torque is the aerodynamic moment about the point, projected
-        onto the direction.
+        "direction": [u,v,w], "frame": "rocket", "marker": "WALL_FIN_2"}, in
+        the rocket frame (nose along +Z, origin at the nose tip) unless
+        "frame" is "solver". The torque is integrated from the forces on
+        that fin's own surface (marker) only, moved to the point and
+        projected onto the direction (right-hand rule). Leave "marker" out
+        and the fin whose surface the axis passes nearest is used; the
+        notes say which. A mesh with all fins in one WALL_FINS marker gives
+        no torque (null) until remeshed.
+    cg_rocket_m:
+        Centre of gravity [x, y, z] in the rocket frame, e.g. [0, 0, -0.62]
+        for a CG 0.62 m behind the nose tip. Moments (moment_rocket_nm), the
+        roll/pitch/yaw coefficients and the static margin in calibres are
+        taken about it.
+    averaging_window_iterations:
+        Average forces and moments over the last N iterations and report the
+        oscillation amplitude -- for blunt bodies (a cut-off nose) whose
+        solution keeps oscillating. 0 (default) takes the last iteration.
     velocity_type, velocity_val format:
         Always a plain number plus its unit in velocity_type -- never a
         string such as "300 m/s" or "M2". Mach 0.8 is velocity_type='mach',
@@ -955,11 +1109,13 @@ def run_aerodynamic_simulation(
                     if convective_scheme
                     else None
                 ),
+                averaging_window_iterations=averaging_window_iterations,
             ),
             reference=ReferenceValues(
                 reference_area_m2=reference_area_m2,
                 reference_length_m=reference_length_m,
                 moment_origin=_pivot_origin(moment_origin, pivot_height_m),
+                cg_rocket_m=cg_rocket_m,
             ),
             hinge_axes=axes,
         )
@@ -1031,16 +1187,23 @@ def run_aerodynamic_simulation(
             "cl": result.cl,
             "cs": result.cs,
             "cm_pitch": result.cm_pitch,
+            "cn_normal": result.cn_normal,
+            "cy_side": result.cy_side,
+            "cl_roll": result.cl_roll,
+            "cm_pitch_rocket": result.cm_pitch_rocket,
+            "cn_yaw": result.cn_yaw,
         },
         center_of_pressure_rocket_frame=result.center_of_pressure_rocket,
         center_of_pressure_solver_frame=result.center_of_pressure,
         **_cop_from_nose(result.center_of_pressure_rocket, mesh_record),
+        **_aero_extras(result),
         hinge_torques=[
             {
                 "name": torque.name,
-                "torque_nm": torque.torque_nm,
-                "moment_vector_nm": torque.moment_vector_nm,
+                "torque_nm": _finite_or_none(torque.torque_nm),
+                "moment_vector_nm": [_finite_or_none(v) for v in torque.moment_vector_nm],
                 "frame": torque.frame.value,
+                "marker": torque.marker,
             }
             for torque in result.hinge_torques
         ],
@@ -2180,6 +2343,7 @@ def run_parametric_sweep_tool(
     mpi_ranks: int = 10,
     stop_on_error: bool = False,
     pivot_height_m: float | None = None,
+    cg_rocket_m: list[float] | None = None,
 ) -> dict[str, Any]:
     """Sweep one parameter across a list of values.
 
@@ -2208,6 +2372,9 @@ def run_parametric_sweep_tool(
         (rocket +X). The flow is unchanged -- the solver tilts the air, not
         the model -- but pitching moments (cm_pitch) are taken about the
         pivot.
+    cg_rocket_m:
+        Centre of gravity in the rocket frame; moments, coefficients and the
+        static margin of every point are taken about it.
     """
     store = _store()
     try:
@@ -2240,7 +2407,8 @@ def run_parametric_sweep_tool(
                 max_iterations=int(fixed.get("max_iterations") or _iteration_limit()),
             ),
             reference=ReferenceValues(
-                moment_origin=_pivot_origin(None, pivot_height_m)
+                moment_origin=_pivot_origin(None, pivot_height_m),
+                cg_rocket_m=cg_rocket_m,
             ),
             hinge_axes=axes,
         )
@@ -2278,6 +2446,160 @@ def run_parametric_sweep_tool(
             point.update(_cop_from_nose(point.get("center_of_pressure_rocket"), mesh_record))
     store.write_json(record.record_id, "sweep.json", report)
     return _ok(sweep_id=record.record_id, **report)
+
+
+@server.tool(
+    name="run_fin_deflection_sweep",
+    description=(
+        "Sweep the deflection of all-moving fins -- in 'pitch', 'yaw' or "
+        "'roll' mode, or 'single' fins -- optionally against several angles "
+        "of attack (a 2D alpha x delta sweep). Every deflection is re-meshed "
+        "from the geometry of mesh_id with the fins turned, then solved. "
+        "Returns the aerodynamic derivatives CN_alpha, Cm_alpha, CN_delta, "
+        "Cm_delta, Cn_delta, Cl_delta, Ch_alpha and Ch_delta (hinge moment "
+        "per fin), the centre of pressure against alpha and against delta, "
+        "and writes the tables as CSV and JSON for a flight simulator. Slow: "
+        "one mesh per deflection plus one solve per point."
+    ),
+)
+def run_fin_deflection_sweep(
+    mesh_id: str,
+    fins: list[dict[str, Any]],
+    mode: str = "pitch",
+    deflections_deg: list[float] | None = None,
+    alphas_deg: list[float] | None = None,
+    selected_fins: list[str] | None = None,
+    velocity_type: str = "tas",
+    velocity_val: float = 50.0,
+    sideslip_deg: float = 0.0,
+    altitude_m: float = 0.0,
+    cg_rocket_m: list[float] | None = None,
+    mpi_ranks: int = 10,
+    max_iterations: int | None = None,
+    averaging_window_iterations: int = 0,
+    stop_on_error: bool = False,
+) -> dict[str, Any]:
+    """Fin deflection sweep and the derivatives it gives.
+
+    Parameters
+    ----------
+    mesh_id:
+        A mesh of the UNDEFLECTED rocket; its geometry settings (file, nose,
+        scale, mesh resolution) are reused for every deflected mesh. The STEP
+        file must hold each movable fin as its own solid.
+    fins:
+        Every movable fin: {"name": "fin_py", "point": [x, y, z],
+        "direction": [u, v, w], "frame": "rocket", "solid_index": null}.
+        Hinge axes in the rocket frame (metres, nose +Z, origin at the nose
+        tip); for a cruciform rocket the four radial axes. The torque about
+        each is reported as hinge_<name>_nm and Ch[<name>].
+    mode:
+        'pitch': the fins along rocket +-Y deflect so all push towards +X
+        (like a positive alpha); 'yaw': the fins along +-X push towards +Y;
+        'roll': all fins +delta (rolls clockwise seen from the nose,
+        negative M_z); 'single': only selected_fins, each +delta. Positive
+        deflection of one fin is right-handed about its axis pointing out of
+        the body.
+    deflections_deg:
+        Commanded deflections, e.g. [-10, -5, 0, 5, 10]. Include 0: each
+        deflected point then carries its control increment against it.
+    alphas_deg:
+        Angles of attack solved on every deflection; default [0]. Give
+        several for a 2D sweep and for CN_alpha / Cm_alpha.
+    selected_fins:
+        For mode 'single', the fin names to move.
+    velocity_type, velocity_val, sideslip_deg, altitude_m:
+        Flight condition, as for run_aerodynamic_simulation. 20-80 m/s is
+        solved incompressible.
+    cg_rocket_m:
+        Centre of gravity, rocket frame; moments and the static margin are
+        taken about it. Strongly recommended.
+    averaging_window_iterations:
+        Average forces over the last N iterations (oscillating blunt bodies).
+    """
+    from backend.control_sweep import ControlSweepError, run_control_sweep
+
+    store = _store()
+    try:
+        mesh_record = store.get(mesh_id)
+        mesh_request = MeshRequest.model_validate(
+            store.read_json(mesh_id, "mesh_request.json")
+        )
+    except RecordNotFoundError as error:
+        return _error(str(error), mesh_id=mesh_id)
+    except Exception as error:  # noqa: BLE001 - reported
+        return _error(
+            f"mesh {mesh_id} has no stored geometry settings to re-mesh from: {error}",
+            mesh_id=mesh_id,
+        )
+    if not fins:
+        return _error("give the movable fins: their hinge axes and names")
+
+    gate = _orientation_gate(_mesh_geometry_key(store, mesh_record), mesh_id=mesh_id)
+    if gate is not None:
+        return gate
+
+    try:
+        movable = _fin_deflections(fins)
+        run_request = AeroRunRequest(
+            mesh_id=mesh_id,
+            flow=FlowParams(
+                velocity_type=VelocityType(velocity_type),
+                velocity_value=velocity_val,
+                aoa_deg=float((alphas_deg or [0.0])[0]),
+                sideslip_deg=sideslip_deg,
+                altitude_m=altitude_m,
+            ),
+            solver=SolverParams(
+                mpi_ranks=mpi_ranks,
+                max_iterations=max_iterations or _iteration_limit(),
+                averaging_window_iterations=averaging_window_iterations,
+            ),
+            reference=ReferenceValues(
+                reference_area_m2=mesh_record.metadata.get("reference_area_m2"),
+                reference_length_m=mesh_record.metadata.get("reference_length_m"),
+                cg_rocket_m=cg_rocket_m,
+            ),
+        )
+    except Exception as error:
+        return _error(f"invalid parameters: {error}")
+
+    record = store.create("sweep", {"mesh_id": mesh_id, "parameter": f"fin_{mode}"})
+    try:
+        sweep = run_control_sweep(
+            mesh_request,
+            run_request,
+            movable,
+            mode=mode,
+            deltas_deg=deflections_deg or [-10.0, -5.0, 0.0, 5.0, 10.0],
+            alphas_deg=alphas_deg or [0.0],
+            selected=selected_fins,
+            output_root=record.directory,
+            runner=_runner(),
+            stop_on_error=stop_on_error,
+            on_iteration=_broadcast_iteration,
+            on_line=_broadcast_line,
+        )
+    except ControlSweepError as error:
+        store.update_metadata(record.record_id, {"failed": str(error)})
+        return _error(str(error), sweep_id=record.record_id)
+    except Exception as error:  # noqa: BLE001 - reported
+        store.update_metadata(record.record_id, {"failed": str(error)})
+        return _error(str(error), sweep_id=record.record_id)
+    finally:
+        _broadcast_finished()
+
+    csv_path, derivatives_csv = sweep.write_csv(record.path("control_sweep.csv"))
+    json_path = sweep.write_json(record.path("control_sweep.json"))
+    report = sweep.as_dict()
+    store.write_json(record.record_id, "sweep.json", report)
+    return _ok(
+        sweep_id=record.record_id,
+        csv_path=str(csv_path),
+        derivatives_csv_path=str(derivatives_csv),
+        json_path=str(json_path),
+        **report,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2764,6 +3086,7 @@ TOOL_FUNCTIONS: dict[str, Any] = {
     "sps30_housing_study": sps30_housing_study,
     "generate_cfd_visualization": generate_cfd_visualization,
     "run_parametric_sweep": run_parametric_sweep_tool,
+    "run_fin_deflection_sweep": run_fin_deflection_sweep,
     "list_runs": list_runs,
     "check_environment": check_environment,
     "get_active_geometry": get_active_geometry,
@@ -2782,6 +3105,7 @@ LONG_RUNNING_TOOLS = frozenset(
         "set_geometry_and_mesh",
         "run_aerodynamic_simulation",
         "run_parametric_sweep",
+        "run_fin_deflection_sweep",
     }
 )
 

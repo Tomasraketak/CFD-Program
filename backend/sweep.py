@@ -73,6 +73,11 @@ class SweepPoint:
             "center_of_pressure": self.result.center_of_pressure,
             "force_rocket_n": self.result.force_rocket_n,
             "center_of_pressure_rocket": self.result.center_of_pressure_rocket,
+            "moment_rocket_nm": self.result.moment_rocket_nm,
+            "cl_roll": self.result.cl_roll,
+            "cm_pitch_rocket": self.result.cm_pitch_rocket,
+            "cn_yaw": self.result.cn_yaw,
+            "static_margin_cal": self.result.static_margin_cal,
             "hinge_torques": {
                 torque.name: torque.torque_nm
                 for torque in self.result.hinge_torques
@@ -353,3 +358,15 @@ def linear_values(start: float, stop: float, count: int) -> list[float]:
     if count == 1:
         return [float(start)]
     return [float(v) for v in np.linspace(start, stop, count)]
+
+
+# Sweeps over fin deflection (which re-mesh at every point) live in their own
+# module; they are re-exported here so every sweep is found in one place.
+from backend.control_sweep import (  # noqa: E402
+    CONTROL_MODES,
+    ControlPoint,
+    ControlSweepError,
+    ControlSweepResult,
+    mode_gains,
+    run_control_sweep,
+)

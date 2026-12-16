@@ -30,6 +30,7 @@ from core.models import (
     SolverParams,
     TurbulenceModel,
 )
+from core.frames import to_solver
 from core.units import MACH_SUBSONIC_MAX
 
 # Wall-function treatment matching the y+ 30-60 band the mesher targets.
@@ -268,6 +269,9 @@ def build_aero_config(
         add(f"MARKER_SYM= ( {MARKER_SYMMETRY} )")
     marker_list = ", ".join(context.wall_markers)
     add(f"MARKER_PLOTTING= ( {marker_list} )")
+    # Every wall is monitored separately -- the body and each fin -- so the
+    # forces breakdown and the history carry one block per marker. A fin's
+    # hinge torque is integrated from its own block, never from the totals.
     add(f"MARKER_MONITORING= ( {marker_list} )")
     add("")
 
@@ -388,6 +392,10 @@ def build_aero_config(
     # among others -- fails on a missing file.
     add("WRT_RESTART_OVERWRITE= YES")
     add("READ_BINARY_RESTART= YES")
+    # Totals plus one block per monitored marker; see
+    # parse_forces_breakdown_per_marker.
+    add("WRT_FORCES_BREAKDOWN= YES")
+    add("BREAKDOWN_FILENAME= forces_breakdown.dat")
     add(f"OUTPUT_WRT_FREQ= {context.output_write_frequency}")
     residuals = "RMS_PRESSURE, RMS_VELOCITY-X" if incompressible else "RMS_DENSITY, RMS_ENERGY"
     add(
@@ -395,7 +403,10 @@ def build_aero_config(
         "SIDEFORCE, MOMENT_X, MOMENT_Y, MOMENT_Z )"
     )
     add(
-        "HISTORY_OUTPUT= ( ITER, RMS_RES, REL_RMS_RES, AERO_COEFF, FORCES_BREAKDOWN )"
+        # AERO_COEFF_SURF adds per-marker columns, which is what lets a
+        # fin's forces be averaged over an oscillating window too.
+        "HISTORY_OUTPUT= ( ITER, RMS_RES, REL_RMS_RES, AERO_COEFF, "
+        "AERO_COEFF_SURF, FORCES_BREAKDOWN )"
     )
     add("SCREEN_WRT_FREQ_INNER= 1")
     add("")
@@ -409,7 +420,7 @@ def build_config_for_request(
     reference: ReferenceValues,
     measured_area_m2: float,
     measured_length_m: float,
-    wall_markers: tuple[str, ...] = (MARKER_WALL_ROCKET, MARKER_WALL_FINS),
+    wall_markers: tuple[str, ...] | None = None,
     has_symmetry: bool = False,
     solver: SolverParams | None = None,
     restart_filename: str | None = None,
@@ -428,13 +439,10 @@ def build_config_for_request(
     """
     area = reference.reference_area_m2 or measured_area_m2
     length = reference.reference_length_m or measured_length_m
+    if wall_markers is None:
+        wall_markers = (MARKER_WALL_ROCKET, MARKER_WALL_FINS)
 
-    if reference.moment_origin is not None:
-        origin = tuple(float(v) for v in reference.moment_origin)
-    elif request.hinge_axes:
-        origin = tuple(float(v) for v in request.hinge_axes[0].solver_point())
-    else:
-        origin = (0.0, 0.0, 0.0)
+    origin = tuple(float(v) for v in solver_moment_origin(request, reference))
 
     context = ConfigContext(
         mesh_filename=mesh_filename,
@@ -448,6 +456,54 @@ def build_config_for_request(
         output_write_frequency=output_write_frequency,
     )
     return build_aero_config(request.flow, solver or request.solver, context)
+
+
+def solver_moment_origin(
+    request: AeroRunRequest, reference: ReferenceValues | None = None
+) -> tuple[float, float, float]:
+    """The point SU2 references its moments to, in the solver frame.
+
+    An explicit ``moment_origin`` wins, then the centre of gravity, then the
+    first hinge point (the historic default), then the nose tip.
+    """
+    reference = reference or request.reference
+    if reference.moment_origin is not None:
+        return tuple(float(v) for v in reference.moment_origin)  # type: ignore[return-value]
+    if reference.cg_rocket_m is not None:
+        return tuple(to_solver(reference.cg_rocket_m))  # type: ignore[return-value]
+    for hinge in request.hinge_axes:
+        try:
+            return tuple(float(v) for v in hinge.solver_point())  # type: ignore[return-value]
+        except ValueError:
+            continue
+    return (0.0, 0.0, 0.0)
+
+
+def wall_markers_of_mesh(mesh_path: Path | str) -> tuple[str, ...] | None:
+    """The wall markers a ``.su2`` file declares, body first.
+
+    Everything but the farfield and symmetry markers is a wall. A mesh
+    written before fins had markers of their own carries WALL_FINS, and is
+    read exactly as before. None when the file declares no markers at all,
+    which leaves the caller's default in place.
+    """
+    from backend.su2_mesh import read_su2_header
+
+    try:
+        markers = list(read_su2_header(mesh_path)["markers"])  # type: ignore[arg-type]
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    walls = [name for name in markers if name not in (MARKER_FARFIELD, MARKER_SYMMETRY)]
+    if not walls:
+        return None
+    walls.sort(key=lambda name: (name != MARKER_WALL_ROCKET, _natural_key(name)))
+    return tuple(walls)
+
+
+def _natural_key(name: str) -> list:
+    import re
+
+    return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", name)]
 
 
 def write_config(text: str, path: Path | str) -> Path:

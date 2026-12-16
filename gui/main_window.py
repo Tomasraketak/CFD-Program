@@ -66,8 +66,10 @@ from gui.theme import (
     TEXT_MUTED,
     WARNING,
 )
+from gui.fin_controls import ControlSweepChart, FinDeflectionTable, ResultTable
 from gui.workers import (
     AeroWorker,
+    ControlSweepWorker,
     GeometryPreviewWorker,
     MeshWorker,
     SweepWorker,
@@ -334,6 +336,7 @@ class AerodynamicsTab(QtWidgets.QWidget):
         super().__init__(parent)
         self.store = store
         self.mesh_id: str | None = None
+        self._last_mesh_request: Any = None
         self.mesh_result: Any = None
         self.pool = QtCore.QThreadPool.globalInstance()
         self._worker: Any = None
@@ -378,6 +381,8 @@ class AerodynamicsTab(QtWidgets.QWidget):
         layout.addWidget(self._domain_group())
         layout.addWidget(self._flight_group())
         layout.addWidget(self._hinge_group())
+        layout.addWidget(self._fins_group())
+        layout.addWidget(self._moments_group())
         layout.addWidget(self._mesh_group())
         layout.addStretch(1)
 
@@ -602,9 +607,90 @@ class AerodynamicsTab(QtWidgets.QWidget):
         self.hinge_direction.valueChanged.connect(self._draw_hinge)
         layout.addRow("Direction", self.hinge_direction)
 
+        self.hinge_marker = QtWidgets.QComboBox()
+        self.hinge_marker.setEditable(True)
+        self.hinge_marker.addItem("Automatic (nearest fin)", None)
+        self.hinge_marker.setToolTip(
+            "The fin surface the torque is integrated over. Only that fin's "
+            "forces count, never the whole rocket's. Automatic takes the fin "
+            "the axis passes nearest; the log says which."
+        )
+        layout.addRow("Fin surface", self.hinge_marker)
+
         show = QtWidgets.QPushButton("Show axis in 3D")
         show.clicked.connect(self._draw_hinge)
         layout.addRow("", show)
+        return group
+
+    def _fins_group(self) -> QtWidgets.QGroupBox:
+        """All-moving fins: deflections, recognition and the control sweep."""
+        group = QtWidgets.QGroupBox("Movable fins")
+        layout = QtWidgets.QFormLayout(group)
+        self.fin_table = FinDeflectionTable()
+        layout.addRow(self.fin_table)
+
+        self.fuse_solids = QtWidgets.QCheckBox("Fuse body and fins into one solid")
+        self.fuse_solids.setChecked(True)
+        self.fuse_solids.setToolTip(
+            "A STEP file with the body and fins as separate solids (Fusion 360) "
+            "is fused into one watertight body. Deflected fins need this."
+        )
+        layout.addRow("", self.fuse_solids)
+
+        self.fin_points = QtWidgets.QLineEdit()
+        self.fin_points.setPlaceholderText("optional: x, y, z; x, y, z ... (rocket axes, m)")
+        self.fin_points.setToolTip(
+            "One point on or near each fin. Without them fins are recognised "
+            "by shape: thin plates in a plane through the rocket axis; legs "
+            "and rail buttons stay with the body."
+        )
+        layout.addRow("Fin points", self.fin_points)
+
+        self.control_mode = QtWidgets.QComboBox()
+        for mode, label in (
+            ("pitch", "Pitch (+-Y fins, force +X)"),
+            ("yaw", "Yaw (+-X fins, force +Y)"),
+            ("roll", "Roll (all fins)"),
+            ("single", "Single (first fin)"),
+        ):
+            self.control_mode.addItem(label, mode)
+        layout.addRow("Sweep mode", self.control_mode)
+        self.control_deltas = QtWidgets.QLineEdit("-10, -5, 0, 5, 10")
+        self.control_deltas.setToolTip("Commanded deflections in degrees; include 0")
+        layout.addRow("Deflections", self.control_deltas)
+        self.control_alphas = QtWidgets.QLineEdit("0, 4")
+        self.control_alphas.setToolTip(
+            "Angles of attack solved on every deflection (2D sweep); two or "
+            "more give C_N_alpha and C_m_alpha"
+        )
+        layout.addRow("Alphas", self.control_alphas)
+        return group
+
+    def _moments_group(self) -> QtWidgets.QGroupBox:
+        """Centre of gravity and force averaging."""
+        group = QtWidgets.QGroupBox("Moments and stability")
+        layout = QtWidgets.QFormLayout(group)
+        self.use_cg = QtWidgets.QCheckBox("Take moments about the centre of gravity")
+        layout.addRow("", self.use_cg)
+        self.cg_point = VectorInput((0.0, 0.0, -0.6))
+        self.cg_point.setToolTip(
+            "Centre of gravity in rocket axes, metres: a CG 0.6 m behind the "
+            "nose tip is (0, 0, -0.6). Roll, pitch and yaw moments and the "
+            "static margin (calibres, positive = stable) are taken about it."
+        )
+        self.cg_point.setEnabled(False)
+        self.use_cg.toggled.connect(self.cg_point.setEnabled)
+        layout.addRow("CG", self.cg_point)
+        self.averaging = QtWidgets.QSpinBox()
+        self.averaging.setRange(0, 50_000)
+        self.averaging.setSingleStep(100)
+        self.averaging.setSpecialValueText("off")
+        self.averaging.setToolTip(
+            "Average forces and moments over the last N iterations and report "
+            "how much they oscillate -- for a blunt, cut-off nose whose RANS "
+            "solution never settles. Off takes the last iteration."
+        )
+        layout.addRow("Average over", self.averaging)
         return group
 
     def _mesh_group(self) -> QtWidgets.QGroupBox:
@@ -702,12 +788,19 @@ class AerodynamicsTab(QtWidgets.QWidget):
         self.sweep_button = QtWidgets.QPushButton("Batch sweep")
         self.sweep_button.clicked.connect(self.run_sweep)
         self.sweep_button.setEnabled(False)
+        self.fin_sweep_button = QtWidgets.QPushButton("Fin sweep")
+        self.fin_sweep_button.setToolTip(
+            "Mesh each fin deflection and solve every alpha on it; derivatives, "
+            "centre-of-pressure curves and CSV/JSON tables"
+        )
+        self.fin_sweep_button.clicked.connect(self.run_control_sweep)
         self.cancel_button = QtWidgets.QPushButton("Cancel")
         self.cancel_button.clicked.connect(self.cancel)
         self.cancel_button.setEnabled(False)
 
         for button in (
-            self.mesh_button, self.run_button, self.sweep_button, self.cancel_button
+            self.mesh_button, self.run_button, self.sweep_button,
+            self.fin_sweep_button, self.cancel_button,
         ):
             row.addWidget(button)
         layout.addLayout(row)
@@ -764,6 +857,14 @@ class AerodynamicsTab(QtWidgets.QWidget):
             card.setToolTip(AXIS_CONVENTION)
             axis_cards.addWidget(card)
         layout.addLayout(axis_cards)
+
+        self.result_tabs = QtWidgets.QTabWidget()
+        self.result_table = ResultTable()
+        self.control_chart = ControlSweepChart()
+        self.result_tabs.addTab(self.result_table, "Moments and loads")
+        self.result_tabs.addTab(self.control_chart, "Fin sweep")
+        self.result_tabs.setMaximumHeight(260)
+        layout.addWidget(self.result_tabs, 1)
 
         self.log = QtWidgets.QPlainTextEdit()
         self.log.setObjectName("log")
@@ -1085,6 +1186,9 @@ class AerodynamicsTab(QtWidgets.QWidget):
             pitch_axis=AxisDirection(pitch) if pitch else None,
             reference_origin=self.reference_origin.value(),
             scale_to_meters=self.scale.value(),
+            fin_deflections=self.fin_table.value(),
+            fin_points=_parse_points(self.fin_points.text()),
+            fuse_solids=self.fuse_solids.isChecked(),
         )
 
     def solver_params(self) -> SolverParams:
@@ -1097,6 +1201,7 @@ class AerodynamicsTab(QtWidgets.QWidget):
             cfl_growth=_auto_value(self.cfl_growth),
             cfl_max=_auto_value(self.cfl_max),
             max_iterations=self.max_iterations.value(),
+            averaging_window_iterations=self.averaging.value(),
         )
 
     def domain_params(self) -> DomainParams:
@@ -1129,8 +1234,35 @@ class AerodynamicsTab(QtWidgets.QWidget):
                 point=self.hinge_point.value(),
                 direction=direction,
                 frame=Frame.ROCKET,
+                marker=self._hinge_marker_value(),
             )
         ]
+
+    def _hinge_marker_value(self) -> str | None:
+        """The chosen fin marker, None for automatic."""
+        index = self.hinge_marker.currentIndex()
+        text = self.hinge_marker.currentText().strip()
+        if index == 0 and text == self.hinge_marker.itemText(0):
+            return None
+        return text or None
+
+    def _set_fin_markers(self, markers: list[Any]) -> None:
+        """Offer the fin markers of the current mesh in the hinge box."""
+        current = self._hinge_marker_value()
+        self.hinge_marker.blockSignals(True)
+        while self.hinge_marker.count() > 1:
+            self.hinge_marker.removeItem(1)
+        for info in markers:
+            name = info["name"] if isinstance(info, dict) else info.name
+            azimuth = info["azimuth_deg"] if isinstance(info, dict) else info.azimuth_deg
+            self.hinge_marker.addItem(f"{name}", name)
+            self.hinge_marker.setItemData(
+                self.hinge_marker.count() - 1, f"azimuth {azimuth:.0f} deg",
+                QtCore.Qt.ItemDataRole.ToolTipRole,
+            )
+        if current:
+            self.hinge_marker.setCurrentText(current)
+        self.hinge_marker.blockSignals(False)
 
     # -- project round trip ------------------------------------------------
 
@@ -1146,6 +1278,7 @@ class AerodynamicsTab(QtWidgets.QWidget):
         project.domain = self.domain_params()
         project.flow = self.flow_params()
         project.hinge_axes = self.hinge_axes()
+        project.reference = self.reference_values()
         project.mesh = MeshParams(
             resolution=MeshResolution(self.resolution.currentData()),
             track=SimulationTrack.AERODYNAMIC,
@@ -1174,7 +1307,8 @@ class AerodynamicsTab(QtWidgets.QWidget):
             self.target_yplus, self.ranks, self.scheme, self.cfl_start,
             self.body_kind, self.tilt_axis,
             self.cfl_growth, self.cfl_max, self.max_iterations, self.sweep_values,
-            self.sweep_parameter,
+            self.sweep_parameter, self.fin_table, self.fuse_solids, self.fin_points,
+            self.use_cg, self.cg_point, self.averaging, self.hinge_marker,
         ]
         for widget in widgets:
             widget.blockSignals(True)
@@ -1219,9 +1353,20 @@ class AerodynamicsTab(QtWidgets.QWidget):
                     geometry.pitch_axis.value if geometry.pitch_axis else None
                 ))
             )
+            self.fin_table.set_value(list(geometry.fin_deflections))
+            self.fuse_solids.setChecked(geometry.fuse_solids)
+            self.fin_points.setText(
+                "; ".join(", ".join(f"{v:g}" for v in point) for point in geometry.fin_points)
+            )
             # After the scale and the nose axis, so the project's own values
             # are what reach the assistant.
             self._on_step_path_changed(keep_scale=True)
+
+        cg = project.reference.cg_rocket_m
+        self.use_cg.setChecked(cg is not None)
+        self.cg_point.setEnabled(cg is not None)
+        if cg is not None:
+            self.cg_point.set_value(tuple(cg))
 
         domain = project.domain
         index = self.domain_shape.findText(domain.shape.value)
@@ -1249,6 +1394,8 @@ class AerodynamicsTab(QtWidgets.QWidget):
             self.hinge_name.setText(hinge.name)
             self.hinge_point.set_value(tuple(hinge.point))
             self.hinge_direction.set_value(tuple(hinge.direction))
+            if hinge.marker:
+                self.hinge_marker.setCurrentText(hinge.marker)
 
         mesh_index = self.resolution.findText(project.mesh.resolution.value)
         if mesh_index >= 0:
@@ -1271,6 +1418,7 @@ class AerodynamicsTab(QtWidgets.QWidget):
         _set_auto(self.cfl_growth, solver.cfl_growth)
         _set_auto(self.cfl_max, solver.cfl_max)
         self.max_iterations.setValue(solver.max_iterations)
+        self.averaging.setValue(solver.averaging_window_iterations)
 
         sweep_index = self.sweep_parameter.findText(project.sweep.parameter)
         if sweep_index >= 0:
@@ -1312,6 +1460,7 @@ class AerodynamicsTab(QtWidgets.QWidget):
 
         record = self.store.create("mesh", {"step_file_path": request.geometry.step_file_path})
         self.mesh_id = record.record_id
+        self._last_mesh_request = request
         worker = MeshWorker(request, record.path("mesh.su2"))
         worker.signals.progress.connect(self.append_log)
         worker.signals.finished.connect(self._mesh_finished)
@@ -1329,8 +1478,21 @@ class AerodynamicsTab(QtWidgets.QWidget):
                 "cell_count": result.cell_count,
                 "reference_area_m2": result.reference_area_m2,
                 "reference_length_m": result.reference_length_m,
+                "fin_markers": [info.model_dump() for info in result.fin_markers],
             },
         )
+        try:
+            self.store.write_json(self.mesh_id, "mesh_request.json", self._last_mesh_request)
+        except Exception:  # noqa: BLE001 - only the fin sweep needs it
+            pass
+        self._set_fin_markers(result.fin_markers)
+        for info in result.fin_markers:
+            self.append_log(
+                f"  {info.name}: azimuth {info.azimuth_deg:.0f} deg"
+                + (f", deflected {info.deflection_deg:+g} deg" if info.deflection_deg else "")
+            )
+        for note in result.notes:
+            self.append_log(f"  {note}")
         self.append_log(
             f"Mesh ready: {result.cell_count:,} cells, y+ "
             f"{result.estimated_yplus:.1f}, quality {result.min_quality:.3f}"
@@ -1349,7 +1511,8 @@ class AerodynamicsTab(QtWidgets.QWidget):
 
         height = self.pivot_height.value()
         return ReferenceValues(
-            moment_origin=pivot_moment_origin(height) if height else None
+            moment_origin=pivot_moment_origin(height) if height else None,
+            cg_rocket_m=self.cg_point.value() if self.use_cg.isChecked() else None,
         )
 
     def run_simulation(self) -> None:
@@ -1481,6 +1644,11 @@ class AerodynamicsTab(QtWidgets.QWidget):
             f"Force in rocket axes: X {fx:.2f} N, Y {fy:.2f} N, Z {fz:.2f} N "
             "(Z along the nose)"
         )
+        self.result_table.show_result(result)
+        self.result_tabs.setCurrentWidget(self.result_table)
+        margin = getattr(result, "static_margin_cal", None)
+        if margin is not None:
+            self.append_log(f"Static margin {margin:.2f} calibres about the CG")
         for note in getattr(result, "notes", []):
             self.append_log(note)
 
@@ -1527,6 +1695,66 @@ class AerodynamicsTab(QtWidgets.QWidget):
         worker.signals.failed.connect(self._operation_failed)
         self._start(worker, f"Sweeping {len(values)} points ...")
 
+    def run_control_sweep(self) -> None:
+        """Mesh every fin deflection and solve each alpha on it."""
+        try:
+            fins = self.fin_table.value()
+            deltas = _parse_numbers(self.control_deltas.text())
+            alphas = _parse_numbers(self.control_alphas.text()) or [self.aoa.value()]
+            if not fins:
+                raise ValueError("add the movable fins (their hinge axes) first")
+            if not deltas:
+                raise ValueError("enter at least one deflection")
+            geometry = self.geometry_params().model_copy(update={"fin_deflections": []})
+            mesh_request = MeshRequest(
+                geometry=geometry,
+                domain=self.domain_params(),
+                mesh=MeshParams(
+                    resolution=MeshResolution(self.resolution.currentData()),
+                    track=SimulationTrack.AERODYNAMIC,
+                    boundary_layers=self.layers.value(),
+                    target_yplus=self.target_yplus.value(),
+                ),
+                sizing_flow=self.flow_params(),
+            )
+            run_request = AeroRunRequest(
+                mesh_id=self.mesh_id or "control-sweep",
+                flow=self.flow_params(),
+                solver=self.solver_params(),
+                reference=self.reference_values(),
+            )
+        except Exception as error:
+            self._warn(f"Invalid settings:\n{error}")
+            return
+
+        from backend.runner import SU2Runner
+
+        record = self.store.create("sweep", {"parameter": f"fin_{self.control_mode.currentData()}"})
+        worker = ControlSweepWorker(
+            mesh_request, run_request, fins, self.control_mode.currentData(),
+            deltas, alphas, record.directory, SU2Runner(),
+        )
+        worker.signals.progress.connect(self.append_log)
+        worker.signals.finished.connect(self._control_sweep_finished)
+        worker.signals.failed.connect(self._operation_failed)
+        self._start(
+            worker,
+            f"Fin sweep: {len(deltas)} deflections x {len(alphas)} alphas "
+            "(one mesh per deflection) ...",
+        )
+
+    def _control_sweep_finished(self, sweep: Any) -> None:
+        """Plot the sweep and report its derivatives."""
+        self._finish()
+        self.control_chart.show_sweep(sweep)
+        self.result_tabs.setCurrentWidget(self.control_chart)
+        succeeded = sum(1 for point in sweep.points if point.result is not None)
+        self.append_log(f"Fin sweep complete: {succeeded} of {len(sweep.points)} points")
+        for key, value in sweep.derivatives()["per_degree"].items():
+            if math.isfinite(value):
+                self.append_log(f"  {key} = {value:.5g} per degree")
+        self.append_log("  Tables written as control_sweep.csv / .json in the sweep folder.")
+
     def _sweep_finished(self, sweep: Any) -> None:
         """Summarise a completed sweep."""
         self._finish()
@@ -1554,7 +1782,9 @@ class AerodynamicsTab(QtWidgets.QWidget):
         self._worker = worker
         self.progress.setVisible(True)
         self.cancel_button.setEnabled(True)
-        for button in (self.mesh_button, self.run_button, self.sweep_button):
+        for button in (
+            self.mesh_button, self.run_button, self.sweep_button, self.fin_sweep_button
+        ):
             button.setEnabled(False)
         self.append_log(message)
         self.statusMessage.emit(message)
@@ -1574,6 +1804,7 @@ class AerodynamicsTab(QtWidgets.QWidget):
         self.chart.setVisible(False)
         self.cancel_button.setEnabled(False)
         self.mesh_button.setEnabled(True)
+        self.fin_sweep_button.setEnabled(True)
         self.run_button.setEnabled(self.mesh_id is not None)
         self.sweep_button.setEnabled(self.mesh_id is not None)
 
@@ -2527,6 +2758,25 @@ def _auto_value(box: QtWidgets.QDoubleSpinBox) -> float | None:
 def _set_auto(box: QtWidgets.QDoubleSpinBox, value: float | None) -> None:
     """Show a value, or Auto for None."""
     box.setValue(box.minimum() if value is None else value)
+
+
+def _parse_numbers(text: str) -> list[float]:
+    """'-10, -5; 0 5' -> [-10, -5, 0, 5]."""
+    tokens = text.replace(";", " ").replace(",", " ").split()
+    return [float(token) for token in tokens]
+
+
+def _parse_points(text: str) -> list[list[float]]:
+    """'x, y, z; x, y, z' -> [[x, y, z], ...]."""
+    points = []
+    for chunk in text.split(";"):
+        numbers = [float(token) for token in chunk.replace(",", " ").split()]
+        if not numbers:
+            continue
+        if len(numbers) != 3:
+            raise ValueError(f"a fin point needs three coordinates, got '{chunk.strip()}'")
+        points.append(numbers)
+    return points
 
 
 def _opposite_axis(direction: str) -> str:
