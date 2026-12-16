@@ -221,3 +221,48 @@ def extract_surface_triangulation(
     if not blocks:
         return points, np.empty((0, 3), dtype=np.int64)
     return points, np.concatenate(blocks)
+
+
+def write_appendage_rocket_step(path, separate: bool = False):
+    """A small rocket with the awkward appendages of a real one.
+
+    A body tube with a nose, four thin fins, a landing-leg rod (6 mm) parallel
+    to the tube 2 mm off its wall, held by a bracket, and a rail-button block
+    resting tangentially on the tube. The rod and the 2 mm gap are what fold
+    prism fronts into each other; the tangential block is what leaves the
+    surface touching itself; the rod's closed cylindrical face is the kind
+    of periodic face the axial cuts do not open.
+    """
+    import math
+    from pathlib import Path
+
+    import gmsh
+
+    from backend.gmsh_session import gmsh_session
+
+    path = Path(path)
+    radius = 0.03
+    with gmsh_session("appendage_rocket"):
+        occ = gmsh.model.occ
+        nose = occ.addCone(0.0, 0.0, 0.0, 0.08, 0.0, 0.0, 0.004, radius)
+        tube = occ.addCylinder(0.08, 0.0, 0.0, 0.32, 0.0, 0.0, radius)
+        parts = [(3, tube)]
+        for index in range(4):
+            fin = occ.addBox(0.32, -0.0015, 0.9 * radius, 0.07, 0.003, 0.05)
+            occ.rotate([(3, fin)], 0, 0, 0, 1, 0, 0, index * math.pi / 2 + math.pi / 4)
+            parts.append((3, fin))
+        # Landing leg: a 6 mm rod 2 mm off the wall, on a bracket.
+        rod_axis = radius + 0.002 + 0.003
+        rod = occ.addCylinder(0.20, rod_axis, 0.0, 0.18, 0.0, 0.0, 0.003)
+        bracket = occ.addBox(0.24, radius * 0.8, -0.0025, 0.012, rod_axis - radius * 0.8, 0.005)
+        parts += [(3, rod), (3, bracket)]
+        # Rail button: a block touching the tube tangentially on -Y.
+        button = occ.addBox(0.15, -radius - 0.006, -0.004, 0.02, 0.006, 0.008)
+        parts.append((3, button))
+        if separate:
+            occ.synchronize()
+        else:
+            occ.fuse([(3, nose)], parts)
+            occ.synchronize()
+        gmsh.write(str(path))
+    return path

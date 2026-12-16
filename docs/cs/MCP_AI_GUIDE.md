@@ -20,7 +20,7 @@ Jak program ovládat z AI asistenta a kompletní přehled nástrojů.
 
 Model Context Protocol (MCP) je standardní způsob, jak AI asistenti volají
 externí nástroje. AeroThermalStudio obsahuje MCP server, který vystavuje
-**šestnáct nástrojů** pokrývajících vše, co umí program: import CAD, síťování,
+**sedmnáct nástrojů** pokrývajících vše, co umí program: import CAD, síťování,
 aerodynamickou i tepelnou simulaci, vykreslování, parametrické studie a správu
 projektů a nastavení.
 
@@ -116,7 +116,7 @@ asistent pracuje.
 
 ## 3. Přehled nástrojů
 
-Všech šestnáct nástrojů vrací JSON objekt s polem `ok`. Při selhání je
+Všech sedmnáct nástrojů vrací JSON objekt s polem `ok`. Při selhání je
 `ok: false` a `error` nese zprávu určenou k jednání.
 
 ### 3.1 `set_geometry_and_mesh`
@@ -141,8 +141,11 @@ Načte CAD, zarovná jej, postaví oblast a vytvoří síť.
 | `pitch_axis` | string | null | Osa v CAD, kolem které se model naklápí při úhlu náběhu, např. `+Z`; musí být napříč proudem |
 | `sizing_altitude_m` | float | 0.0 | |
 | `max_targeting_iterations` | int | 4 | Pokusy o zásah cílového počtu buněk |
+| `fin_deflections` | list[object] | `[]` | Křidélka otočená před síťováním: `{"name", "point", "direction", "angle_deg", "frame": "rocket"\|"cad", "solid_index"}`. +úhel je pravotočivý kolem osy závěsu mířící ven z trupu. Každé křidélko musí být samostatné těleso |
+| `fin_points` | list[list[3]] | `[]` | Po jednom bodu na křidélko (osy rakety), když test tvaru nestačí |
+| `fuse_solids` | bool | true | Sjednotit soubor ze samostatných těles trupu a křidélek do jednoho tělesa |
 
-Vrací `mesh_id`, `cell_count`, `within_target_band`, `reference_length_m`,
+Vrací `fin_markers` (jeden `WALL_FIN_n` na křidélko, číslované podle azimutu od +X rakety proti směru hodinových ručiček při pohledu od špičky), `mesh_id`, `cell_count`, `within_target_band`, `reference_length_m`,
 `reference_diameter_m`, `reference_area_m2`, `estimated_yplus`,
 `boundary_markers`, `min_quality`, `poor_prism_count`, `wall_time_s`, dále `step_file_path`,
 `scale_to_meters`, `nose_direction` a poznámky, jak se k posledním dvěma
@@ -182,7 +185,9 @@ Spustí jeden bod RANS simulace.
 | `aoa_deg` | float | 0.0 | ±90; nad ±20 jen orientační |
 | `sideslip_deg` | float | 0.0 | ±90; nad ±20 jen orientační |
 | `altitude_m` | float | 0.0 | −610 až 32 000 |
-| `hinge_axes` | list[object] | `[]` | `{"name", "point": [x,y,z], "direction": [u,v,w], "frame": "rocket"}` — osy rakety, pokud `frame` není `"solver"` |
+| `hinge_axes` | list[object] | `[]` | `{"name", "point": [x,y,z], "direction": [u,v,w], "frame": "rocket", "marker": "WALL_FIN_2"}` — osy rakety, pokud `frame` není `"solver"`; moment jen z plochy daného křidélka, bez `marker` z nejbližšího |
+| `cg_rocket_m` | list[3] | null | Těžiště v osách rakety; momenty, C_l/C_m/C_n a statická zásoba se berou k němu |
+| `averaging_window_iterations` | int | 0 | Průměr sil přes posledních N iterací a amplituda kmitání |
 | `reference_area_m2` | float | null | Přepíše naměřenou hodnotu |
 | `reference_length_m` | float | null | Přepíše naměřenou hodnotu |
 | `moment_origin` | list[3] | null | Přepíše výchozí |
@@ -200,7 +205,15 @@ Vrací `sim_id`, `mach`, `axis_convention`, `forces_rocket_frame_n`
 (`fx`/`fy`/`fz`), `forces_solver_frame_n`, `drag_n`, `lift_n`,
 `sideforce_n`, `coefficients` (`cd`/`cl`/`cs`/`cm_pitch`),
 `center_of_pressure_rocket_frame`, `center_of_pressure_solver_frame`,
-`hinge_torques`, `iterations`, `converged` a dále `rescued` s `notes`.
+`hinge_torques` (s použitým `marker`; `torque_nm` je null, když se plocha
+křidélka nenašla — nikdy číslo z celé rakety), `iterations`, `converged` a
+dále `rescued` s `notes`. Také `moment_rocket_nm` (`mx_yaw`, `my_pitch`,
+`mz_roll` kolem `moment_reference_rocket_m`), součinitele `cn_normal`,
+`cy_side`, `cl_roll`, `cm_pitch_rocket`, `cn_yaw`, `static_margin_cal`
+(kalibry, kladná = stabilní), `per_marker` (síla a moment na trupu a na každém
+křidélku), `fin_deflections_deg` a s průměrováním `oscillation_amplitude` a
+`cp_mean_drift_m`. Při natočených křidélkách je působiště definováno i při
+nulovém náběhu; čistý povel klonění žádné nemá.
 
 **Dvě soustavy.** *Soustava rakety* je ta, kterou vidí operátor: špička podél
 +Z, počátek v referenčním bodě. Odpor rakety letící špičkou napřed je záporné
@@ -295,6 +308,7 @@ Dávka simulací přes prohledávaný parametr, se sdílenou sítí.
 | `hinge_axes` | list[object] | `[]` | Jako výše |
 | `mpi_ranks` | int | 10 | |
 | `stop_on_error` | bool | false | Přerušit při prvním selhání |
+| `cg_rocket_m` | list[3] | null | Momenty a statická zásoba každého bodu kolem něj |
 
 Vrací `sweep_id`, `points`, `curves`, `extremes` (včetně
 `servo_sizing_torque_nm`), `succeeded`, `failed`.
@@ -519,6 +533,33 @@ odpor Schiller–Naumann, gravitace a náhodná procházka (random walk) z k a �
 a každou zastaví na stěně, na kterou narazí („trap“). Balíček pro Fluent
 používá DPM Fluentu se stejnými podmínkami na stěnách.
 
+### 3.17 `run_fin_deflection_sweep`
+
+Sweep natočení celopohyblivých křidélek, volitelně proti několika úhlům
+náběhu (2D α × δ), a z něj aerodynamické derivace pro simulátor letu. Každé
+natočení se znovu zasíťuje z geometrie `mesh_id` s otočenými křidélky; všechny
+náběhy na něm sdílejí jeho síť.
+
+| Parametr | Typ | Výchozí | Poznámka |
+|---|---|---|---|
+| `mesh_id` | string | — | **Povinné.** Síť *nenatočené* rakety; její nastavení geometrie se použije znovu |
+| `fins` | list[object] | — | **Povinné.** Každé pohyblivé křidélko: `{"name", "point", "direction", "frame": "rocket", "solid_index"}` |
+| `mode` | string | `"pitch"` | `pitch` (křidélka ±Y tlačí k +X), `yaw` (křidélka ±X tlačí k +Y), `roll` (všechna +δ), `single` |
+| `deflections_deg` | list[float] | `[-10,-5,0,5,10]` | Zahrňte 0 kvůli řídicím přírůstkům |
+| `alphas_deg` | list[float] | `[0]` | Dva a více dají C_N_α a C_m_α |
+| `selected_fins` | list[string] | null | Pro `single` |
+| `velocity_type`, `velocity_val` | | `tas`, 50 | 20–80 m/s se řeší nestlačitelně |
+| `cg_rocket_m` | list[3] | null | Momenty a statická zásoba kolem něj; zadávejte ho |
+| `averaging_window_iterations` | int | 0 | Pro kmitající tupá tělesa |
+
+Vrací `points` (řádek pro každé α, δ: `cn`, `cy`, `cm_pitch`, `cn_yaw`,
+`cl_roll`, `cp_z_m`, `static_margin_cal`, `hinge_<fin>_nm`, `ch_<fin>`),
+`derivatives` (`per_degree` a `per_radian`: `CN_alpha`, `Cm_alpha`,
+`CN_delta`, `Cm_delta`, `Cn_delta`, `Cl_delta`, `Ch[<fin>]_alpha`,
+`Ch[<fin>]_delta`, i s konvencemi), `cp_vs_alpha`, `cp_vs_delta` a
+`csv_path`, `derivatives_csv_path`, `json_path`. NaN se zapisuje jako null.
+Pomalé: jedna síť na natočení plus jeden výpočet na bod.
+
 ---
 
 ## 4. Hotové postupy
@@ -613,6 +654,32 @@ save_project(
 
 Sdělte uživateli cestu. Otevře ji přes **File → Open project** a uvidí přesně
 to nastavení, které jste použili.
+
+### 4.5 Studie řízení a stability
+
+```
+set_geometry_and_mesh(step_file_path = "C:\\models\\rocket_separate_fins.step")
+   └─ fin_markers: WALL_FIN_1 (0 deg) ... WALL_FIN_4 (270 deg)
+
+run_aerodynamic_simulation(            kontrola nastavení v jednom bodě
+     mesh_id = mesh_id, velocity_type = "tas", velocity_val = 50,
+     aoa_deg = 4, cg_rocket_m = [0, 0, -0.62],
+     hinge_axes = [{"name": "fin_py", "point": [0, 0.04, -1.12],
+                    "direction": [0, 1, 0], "marker": "WALL_FIN_2"}])
+   └─ static_margin_cal, moment_rocket_nm, per_marker, hinge_torques
+
+run_fin_deflection_sweep(              derivace pro simulátor
+     mesh_id = mesh_id, mode = "pitch",
+     fins = [čtyři radiální osy], deflections_deg = [-10, -5, 0, 5, 10],
+     alphas_deg = [0, 2, 4, 6], velocity_val = 50, cg_rocket_m = [0, 0, -0.62])
+   └─ derivatives.per_radian, cp_vs_alpha, json_path
+```
+
+Znaménka: +alfa dává +F_x (raketa); stabilní znamená `Cm_alpha` < 0 a kladné
+`static_margin_cal`. Kladné natočení křidélka je pravotočivé kolem osy závěsu
+mířící ven z trupu: v režimu pitch tlačí raketu k +X. U tupé (odříznuté)
+špičky zopakujte s `averaging_window_iterations = 500` a k průměrným číslům
+uveďte `oscillation_amplitude`.
 
 ---
 
@@ -733,7 +800,7 @@ kontextem, ne jako měření.
 
 ## 9. Vestavěný asistent
 
-Těchto šestnáct nástrojů pohání i asistenta **přímo v programu**, v záložce
+Těchto sedmnáct nástrojů pohání i asistenta **přímo v programu**, v záložce
 **AI Assistant**. Je pro obsluhu, která chce napsat požadavek a nechat ho
 provést, aniž by vůbec spouštěla externího MCP klienta.
 

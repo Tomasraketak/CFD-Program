@@ -321,6 +321,28 @@ Working rules:
   along X; do not present it as the rocket's axes. Fin hinge points and
   directions you pass are in rocket axes too, so a fin near the tail of a
   1.3 m rocket has z close to -1.2.
+- Fins: every new mesh has one marker per fin, WALL_FIN_1..N, numbered by
+  azimuth from rocket +X counter-clockwise seen from the nose; the mesh
+  reply lists them. A hinge torque is integrated from that fin's own
+  surface only; pass the fin's marker with the hinge or let the program
+  pick the nearest fin (the notes say which). A torque of null means no fin
+  surface could be identified (old WALL_FINS mesh): offer to remesh, never
+  substitute a whole-rocket number.
+- Ask for the centre of gravity (cg_rocket_m, rocket frame, e.g. [0, 0,
+  -0.62]) whenever stability, moments or derivatives matter: moments,
+  Cl (roll), Cm (pitch), Cn (yaw) and static_margin_cal (calibres, positive
+  = stable) are taken about it.
+- Fin deflections (fin_deflections in set_geometry_and_mesh, or
+  run_fin_deflection_sweep) need each fin as its own solid in the STEP
+  file. Positive angle = right-handed about the hinge axis pointing out of
+  the body: the +Y fin then pushes towards +X, the +X fin towards -Y, all
+  four positive roll the rocket clockwise seen from the nose. Preview with
+  the same fin_deflections before meshing. At zero alpha a deflected
+  rocket does have a centre of pressure (the control force's); a pure roll
+  command has none, only a roll moment.
+- For blunt bodies (a cut-off nose) whose forces keep oscillating, set
+  averaging_window_iterations (e.g. 500) and quote the oscillation
+  amplitude with the averaged result.
 - Rendered images appear in the program's Graphics tab and inline in this
   conversation, where the operator can open and export them. Tell them that
   rather than reading out a file path. To show a shock wave, render

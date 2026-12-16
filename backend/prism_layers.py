@@ -57,6 +57,17 @@ _MAX_REPAIR_ATTEMPTS = 8
 # spreading one ring further each time.
 _FREEZE_ATTEMPTS = 3
 
+# When even that leaves a layer tangled, this many more rounds keep freezing
+# the offenders and a growing ring around them, so the layer is built with a
+# frozen patch -- and a warning -- instead of ending the stack.
+_RESCUE_FREEZE_ATTEMPTS = 6
+
+# In a narrow gap the stack on each wall may fill at most this fraction of
+# the distance to the opposite wall, measured along the marching direction.
+# Both walls march towards each other, so 40 % each leaves a fifth of the
+# gap for the tetrahedra.
+GAP_FILL_FRACTION = 0.40
+
 
 @dataclass
 class PrismLayerResult:
@@ -514,10 +525,98 @@ def _proximity_limits(
     return limits * PROXIMITY_SAFETY
 
 
-def _segments_cross_triangles(
-    start: np.ndarray, end: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray
+def gap_thickness_limits(
+    points: np.ndarray,
+    triangles: np.ndarray,
+    directions: np.ndarray,
+    face_normals: np.ndarray,
+    reach: float,
+    fraction: float = GAP_FILL_FRACTION,
+    chunk: int = 20_000,
 ) -> np.ndarray:
-    """Row-wise: does segment ``start``-``end`` pass through triangle ``abc``?"""
+    """Largest stack each vertex may grow before meeting the opposite wall.
+
+    A ray is cast from every vertex along its marching direction; the first
+    wall it hits that faces back at it -- the other side of a 2.7 mm gap
+    between a landing leg and the tube, say -- caps the vertex's total
+    thickness at ``fraction`` of the distance. The one-ring proximity limit
+    cannot see this: it only compares points on the current front, and the
+    two fronts of a narrow gap start further apart than their stacks end.
+
+    Only gaps narrower than ``reach / fraction`` matter, so only triangles
+    within that distance are tested. Returns ``inf`` where nothing is hit.
+    """
+    vertex_count = len(points)
+    limits = np.full(vertex_count, np.inf)
+    if reach <= 0.0 or not len(triangles):
+        return limits
+    search = reach / fraction
+    corners = points[triangles]
+    centres = corners.mean(axis=1)
+    radii = np.linalg.norm(corners - centres[:, None, :], axis=2).max(axis=1)
+    tree = cKDTree(centres)
+    radius = search + float(radii.max())
+    for begin in range(0, vertex_count, chunk):
+        vertices = np.arange(begin, min(vertex_count, begin + chunk))
+        neighbours = tree.query_ball_point(points[vertices], radius)
+        counts = np.fromiter((len(n) for n in neighbours), dtype=np.int64, count=len(vertices))
+        if not counts.sum():
+            continue
+        vertex = np.repeat(vertices, counts)
+        triangle = np.fromiter(
+            (t for group in neighbours for t in group), dtype=np.int64, count=int(counts.sum())
+        )
+        # Skip the vertex's own triangles; they touch it by construction.
+        own = (triangles[triangle] == vertex[:, None]).any(axis=1)
+        facing = np.einsum("ij,ij->i", directions[vertex], face_normals[triangle]) < 0.0
+        keep = ~own & facing
+        vertex, triangle = vertex[keep], triangle[keep]
+        if not len(vertex):
+            continue
+        start = points[vertex]
+        end = start + directions[vertex] * search
+        a, b, c = (corners[triangle][:, k] for k in range(3))
+        hit, distance = _ray_hits(start, end, a, b, c)
+        if not np.any(hit):
+            continue
+        distance = distance[hit] * search
+        np.minimum.at(limits, vertex[hit], distance * fraction)
+    return limits
+
+
+def _ray_hits(
+    start: np.ndarray, end: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Row-wise segment/triangle hits and the hit parameter along the segment."""
+    direction = end - start
+    edge1, edge2 = b - a, c - a
+    h = np.cross(direction, edge2)
+    det = np.einsum("ij,ij->i", edge1, h)
+    usable = np.abs(det) > 1.0e-30
+    inverse = np.zeros_like(det)
+    inverse[usable] = 1.0 / det[usable]
+    s = start - a
+    u = inverse * np.einsum("ij,ij->i", s, h)
+    q = np.cross(s, edge1)
+    v = inverse * np.einsum("ij,ij->i", direction, q)
+    t = inverse * np.einsum("ij,ij->i", edge2, q)
+    hit = usable & (u >= 0.0) & (v >= 0.0) & (u + v <= 1.0) & (t > 1.0e-9) & (t <= 1.0)
+    return hit, t
+
+
+def _segments_cross_triangles(
+    start: np.ndarray,
+    end: np.ndarray,
+    a: np.ndarray,
+    b: np.ndarray,
+    c: np.ndarray,
+    strict: bool = False,
+) -> np.ndarray:
+    """Row-wise: does segment ``start``-``end`` pass through triangle ``abc``?
+
+    ``strict`` ignores touching -- a crossing on the triangle's boundary or
+    at the segment's ends -- which is how a shared corner must be read.
+    """
     direction = end - start
     edge1 = b - a
     edge2 = c - a
@@ -531,6 +630,12 @@ def _segments_cross_triangles(
     q = np.cross(s, edge1)
     v = inverse * np.einsum("ij,ij->i", direction, q)
     t = inverse * np.einsum("ij,ij->i", edge2, q)
+    if strict:
+        eps = 1.0e-9
+        return (
+            usable & (u > eps) & (v > eps) & (u + v < 1.0 - eps)
+            & (t > eps) & (t < 1.0 - eps)
+        )
     return usable & (u >= 0.0) & (v >= 0.0) & (u + v <= 1.0) & (t >= 0.0) & (t <= 1.0)
 
 
@@ -571,19 +676,45 @@ def front_self_intersections(points: np.ndarray, triangles: np.ndarray) -> np.nd
     reach = np.linalg.norm(centres[first] - centres[second], axis=1)
     keep = reach <= radii[first] + radii[second]
     first, second = first[keep], second[keep]
-    shared = (triangles[first][:, :, None] == triangles[second][:, None, :]).any(axis=(1, 2))
-    first, second = first[~shared], second[~shared]
+    matches = triangles[first][:, :, None] == triangles[second][:, None, :]
+    shared_count = matches.any(axis=2).sum(axis=1)
 
     # Narrow phase: two triangles intersect when an edge of one passes
     # through the other.
-    hit = np.zeros(len(first), dtype=bool)
-    for one, other in ((first, second), (second, first)):
+    hits = []
+    apart = shared_count == 0
+    f0, s0 = first[apart], second[apart]
+    hit = np.zeros(len(f0), dtype=bool)
+    for one, other in ((f0, s0), (s0, f0)):
         a, b, c = (corners[other][:, k] for k in range(3))
         for k in range(3):
             hit |= _segments_cross_triangles(
                 corners[one][:, k], corners[one][:, (k + 1) % 3], a, b, c
             )
-    return np.unique(np.concatenate([first[hit], second[hit]]))
+    hits.append(np.concatenate([f0[hit], s0[hit]]))
+
+    # Triangles sharing one vertex touch there by construction, but where a
+    # concave corner folds the front, the edge of one facing away from the
+    # shared vertex passes through the other -- the "overlapping facets" the
+    # tetrahedral mesher refuses. Only that opposite edge is tested, and
+    # only strictly inside, so the shared corner itself never counts.
+    corner_pairs = shared_count == 1
+    f1, s1 = first[corner_pairs], second[corner_pairs]
+    if len(f1):
+        hit = np.zeros(len(f1), dtype=bool)
+        for one, other in ((f1, s1), (s1, f1)):
+            shared_vertex = (
+                triangles[one][:, :, None] == triangles[other][:, None, :]
+            ).any(axis=2)
+            # The edge of `one` opposite its shared corner.
+            position = np.argmax(shared_vertex, axis=1)
+            rows = np.arange(len(one))
+            start = corners[one][rows, (position + 1) % 3]
+            end = corners[one][rows, (position + 2) % 3]
+            a, b, c = (corners[other][:, k] for k in range(3))
+            hit |= _segments_cross_triangles(start, end, a, b, c, strict=True)
+        hits.append(np.concatenate([f1[hit], s1[hit]]))
+    return np.unique(np.concatenate(hits)).astype(np.int64)
 
 
 def _wedge_volumes(points: np.ndarray, wedges: np.ndarray) -> np.ndarray:
@@ -738,6 +869,37 @@ def extrude_prism_layers(
             f"{diagnostic.non_manifold_vertices.size} vertices on non-manifold "
             "edges frozen before marching"
         )
+
+    # A surface that already crosses itself -- a rail button touching the
+    # tube tangentially, triangulated on both sides of the contact line --
+    # fails every fold test whatever the march does, and used to end in
+    # "could not build a single valid prism layer". Those triangles are
+    # frozen with their neighbours, and judged only against what the march
+    # adds, not against what it was handed.
+    pre_existing = front_self_intersections(points, march_triangles)
+    if len(pre_existing):
+        held = _grow_ring(np.unique(march_triangles[pre_existing]), adjacency)
+        frozen[held] = True
+        warnings.append(
+            f"the wall surface already crosses itself at {len(pre_existing)} "
+            f"triangles (a tangential contact or a sliver gap); {len(held)} "
+            "vertices there are frozen and get no boundary layer"
+        )
+
+    # Narrow gaps: cap each vertex's stack at a fraction of the distance to
+    # the wall opposite it.
+    full_stack = float(nominal_heights.sum())
+    gap_limits = gap_thickness_limits(
+        points, march_triangles, directions, face_normals, full_stack
+    )
+    squeezed = int(np.count_nonzero(gap_limits < full_stack))
+    if squeezed:
+        warnings.append(
+            f"{squeezed} vertices face another wall closer than the stack "
+            "needs; their layers are capped at "
+            f"{GAP_FILL_FRACTION:.0%} of the gap"
+        )
+    thickness_cap = gap_limits if max_thickness is None else np.minimum(gap_limits, max_thickness)
     layers_built = 0
     self_intersecting_layers: list[int] = []
 
@@ -749,9 +911,8 @@ def extrude_prism_layers(
 
         step = np.full(vertex_count, nominal) * visibility
         step = np.minimum(step, proximity)
-        if max_thickness is not None:
-            remaining = np.maximum(max_thickness - thickness, 0.0)
-            step = np.minimum(step, remaining)
+        remaining = np.maximum(thickness_cap - thickness, 0.0)
+        step = np.minimum(step, remaining)
         step[frozen] = 0.0
         step = np.maximum(step, 0.0)
 
@@ -765,7 +926,9 @@ def extrude_prism_layers(
         base_points = np.concatenate(all_points, axis=0)
         layer_wedges = _layer_wedges(march_triangles, layers_built, vertex_count)
         accepted = None
-        for attempt in range(_MAX_REPAIR_ATTEMPTS + 1):
+        rescued_vertices = 0
+        last_attempt = _MAX_REPAIR_ATTEMPTS + _RESCUE_FREEZE_ATTEMPTS
+        for attempt in range(last_attempt + 1):
             volumes = _wedge_volumes(
                 np.concatenate([base_points, candidate], axis=0), layer_wedges
             )
@@ -785,6 +948,8 @@ def extrude_prism_layers(
                 # over itself in a concave corner, which the farfield mesher
                 # cannot accept.
                 folded = front_self_intersections(candidate, march_triangles)
+                if len(pre_existing):
+                    folded = np.setdiff1d(folded, pre_existing)
                 if not len(folded):
                     accepted = candidate
                     break
@@ -792,10 +957,16 @@ def extrude_prism_layers(
                 inverted[folded] = True
                 if attempt == 0:
                     self_intersecting_layers.append(layer_index + 1)
-            if attempt == _MAX_REPAIR_ATTEMPTS:
+            if attempt == last_attempt:
                 break
             offenders = np.unique(march_triangles[inverted])
-            if attempt >= _MAX_REPAIR_ATTEMPTS - _FREEZE_ATTEMPTS:
+            if attempt >= _MAX_REPAIR_ATTEMPTS:
+                # Rescue: rather than give the layer up, hold the tangle and
+                # a ring around it still, one ring wider per round.
+                offenders = _grow_ring(offenders, adjacency, rings=attempt - _MAX_REPAIR_ATTEMPTS + 1)
+                rescued_vertices = int(np.count_nonzero(step[offenders] > 0.0)) + rescued_vertices
+                step[offenders] = 0.0
+            elif attempt >= _MAX_REPAIR_ATTEMPTS - _FREEZE_ATTEMPTS:
                 # Halving has not untangled it: hold the offenders still, and
                 # on each further attempt their neighbours too, so a frozen
                 # patch is not simply overrun by the columns around it.
@@ -817,6 +988,11 @@ def extrude_prism_layers(
                 "positive volume everywhere; stack terminated early"
             )
             break
+        if rescued_vertices:
+            warnings.append(
+                f"layer {layer_index + 1}: {rescued_vertices} vertices frozen to "
+                "untangle the front; the layer is locally thinner there"
+            )
 
         newly_frozen = (step <= 0.0) & ~frozen
         frozen |= step <= 0.0
@@ -898,6 +1074,20 @@ def extrude_prism_layers(
         warnings=warnings,
         diagnostic=diagnostic,
     )
+
+
+def _grow_ring(vertices: np.ndarray, adjacency: list[set[int]], rings: int = 1) -> np.ndarray:
+    """``vertices`` and every vertex within ``rings`` edges of them."""
+    current = np.unique(np.asarray(vertices, dtype=np.int64))
+    for _ in range(max(0, rings)):
+        if not len(current):
+            break
+        current = np.unique(
+            np.concatenate(
+                [current] + [np.fromiter(adjacency[v], dtype=np.int64) for v in current]
+            )
+        )
+    return current
 
 
 def _layer_wedges(

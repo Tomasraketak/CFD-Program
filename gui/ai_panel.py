@@ -712,6 +712,7 @@ class AITab(QtWidgets.QWidget):
             "set_geometry_and_mesh": "typically 30 s to 3 minutes",
             "run_aerodynamic_simulation": "typically 3 to 8 minutes",
             "run_parametric_sweep": "3 to 8 minutes per point",
+            "run_fin_deflection_sweep": "a few minutes to mesh each deflection, plus 3 to 8 minutes per point",
         }.get(name, "a while")
 
         rendered = "\n".join(

@@ -28,6 +28,7 @@ def create_reference_rocket_step(
     fin_thickness: float = 0.004,
     nose_tip_radius: float = 0.0015,
     nose_axis: str = "+X",
+    separate_fins: bool = False,
 ) -> Path:
     """Write a STEP file of a finned sounding rocket.
 
@@ -58,6 +59,10 @@ def create_reference_rocket_step(
         One of ``+X``, ``+Y`` or ``+Z``. The body runs along this axis from
         the nose tip at the origin towards the tail, which is the same sense
         as the meshing parameter ``nose_direction``.
+    separate_fins:
+        Write the body and each fin as separate solids, the way Fusion 360
+        exports an assembly that was never combined. The fin roots reach
+        into the tube. This is the form all-moving fins are meshed from.
 
     Returns
     -------
@@ -127,9 +132,15 @@ def create_reference_rocket_step(
             )
             solids.append((3, tag))
 
-        # Fuse everything into a single watertight solid.
-        fused, _ = occ.fuse([solids[0]], solids[1:])
-        occ.synchronize()
+        if separate_fins:
+            # Body as one solid, each fin as its own.
+            body, _ = occ.fuse([solids[0]], [solids[1]])
+            fused = body + solids[2:]
+            occ.synchronize()
+        else:
+            # Fuse everything into a single watertight solid.
+            fused, _ = occ.fuse([solids[0]], solids[1:])
+            occ.synchronize()
 
         if nose_axis != "+X":
             _rotate_to_axis(occ, fused, nose_axis)

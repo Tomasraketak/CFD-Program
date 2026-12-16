@@ -419,11 +419,24 @@ so nothing is re-meshed to stand the rocket up. Drag on a rocket climbing
 nose-first comes out as a negative F_z.
 
 **Hinge torque** is computed here rather than taken from SU2, because a fin
-hinge is an arbitrary line the solver knows nothing about. The aerodynamic
-moment is transferred to the hinge point with the r × F parallel-axis
-correction and projected onto the hinge axis, so a force acting through the
-hinge line yields exactly zero torque regardless of where the solver's moment
-origin sits.
+hinge is an arbitrary line the solver knows nothing about. Every fin has a
+wall marker of its own (`WALL_FIN_1..N`, numbered by azimuth), SU2 reports
+the force and moment on each marker, and the torque is integrated from the
+fin's own surface only — never from the whole rocket. That moment is
+transferred to the hinge point with the r × F parallel-axis correction and
+projected onto the hinge axis, so a force acting through the hinge line
+yields exactly zero torque regardless of where the solver's moment origin
+sits.
+
+**All-moving fins, moments and derivatives.** Fins exported as separate
+solids can be turned about their hinges before meshing and fused into one
+body. Results carry the full moment about a given centre of gravity (roll,
+pitch, yaw coefficients), the static margin in calibres, forces per surface,
+and the control increment against an undeflected run; a fin deflection
+sweep (pitch, yaw, roll, 2D with alpha) returns C_N_α, C_m_α, C_N_δ, C_m_δ,
+C_n_δ, C_l_δ and the hinge-moment derivatives as CSV and JSON
+(`backend/control_sweep.py`). Forces of an oscillating blunt-nosed solution
+can be averaged over a window, with the oscillation amplitude reported.
 
 Convergence stops on *either* the residual threshold or steady forces — a
 RANS solve often reaches usable forces well before the residual target, and
@@ -551,7 +564,7 @@ out-of-range angle of attack gets a message it can act on.
 
 ### The built-in assistant
 
-`backend/ai_agent.py` drives the same sixteen tools from inside the program
+`backend/ai_agent.py` drives the same seventeen tools from inside the program
 over OpenRouter's OpenAI-compatible API, so no external MCP client is needed.
 Schemas are read from `server.list_tools()` rather than hand-copied, and a
 test asserts the direct-call registry and the registered tool list are

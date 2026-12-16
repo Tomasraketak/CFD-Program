@@ -266,6 +266,7 @@ M 2.000  |  V 680.6 m/s  |  p 101.3 kPa  |  T 288.2 K
 | Name | Label used in results and curves |
 | Point | Any point on the hinge line, metres, in rocket axes (nose along +Z) |
 | Direction | The rotation axis, in rocket axes |
+| Fin surface | The fin marker (`WALL_FIN_n`) whose forces the torque is integrated from; *Automatic* takes the fin the axis passes nearest |
 
 The hinge line is drawn into the viewport over the upright model, so you can
 see it sits where the fin does. Projects saved before rocket axes existed hold
@@ -273,12 +274,24 @@ their hinges in the solver frame; they are converted when the project is
 opened and mean exactly the same hinge.
 
 **How torque is computed.** The solver reports the aerodynamic moment about a
-reference point. That is not what a servo feels. The program:
+reference point. That is not what a servo feels — and the force and moment of
+the *whole rocket* are not either: the drag of the nose and the tube has
+nothing to do with what holds the fin. Every fin therefore has a mesh marker
+of its own, and SU2 reports the force and moment on each marker separately
+(the per-surface blocks of `forces_breakdown.dat`). The program:
 
-1. Takes the total force and the moment about the reference point;
+1. Takes the force and the moment **on that fin's surface only** (its
+   `WALL_FIN_n` marker), about the solver's reference point;
 2. Transfers the moment to your hinge point, using the parallel-axis
    correction `M_hinge = M_ref + (r_ref − r_hinge) × F`;
 3. Projects the result onto your hinge direction.
+
+Without a marker the fin is picked automatically: the one whose surface lies
+closest to the half-line of the hinge axis running out of the body. The log
+and the result notes say which fin was taken. When no fin surface can be
+identified — a mesh made before fins had markers of their own, with all fins
+in one `WALL_FINS` marker — the torque is reported as *undefined* with a note
+asking you to remesh. It is never taken from the whole rocket.
 
 The output is a scalar in newton-metres. Only the component along the axis can
 rotate the fin; the rest is carried by the bearing.
@@ -290,9 +303,157 @@ Reversing the direction reverses the sign. Magnitude is what sizes the servo.
 zero torque, regardless of where the solver's reference sits. This is asserted
 by the test suite.
 
+### Movable fins and deflection
+
+All-moving fins are turned **before meshing**, in the CAD model itself. In
+the *Movable fins* table each row is one fin: its hinge axis (a point and a
+direction, in rocket axes, metres), the deflection in degrees, and optionally
+which solid of the STEP file it is (`Solid #`, counted from 0; empty takes
+the solid nearest the axis). *4 fins (+)* fills in four radial axes at 0, 90,
+180 and 270°.
+
+- The STEP file must hold **each fin as a solid of its own**, the way Fusion
+  360 exports a design whose bodies were never combined. The program turns
+  each fin about its axis, then fuses everything into one watertight body.
+  A fin root reaching into the tube is fine — the fuse cuts it off cleanly.
+- After the fuse there must be **exactly one solid**. If a fin turned so far
+  that it no longer touches the body, the mesh is refused with an
+  explanation instead of meshing floating parts.
+- A file of separate solids is fused into one body even with no deflection
+  (*Fuse body and fins into one solid*, on by default).
+- A deflected rocket is a different geometry: it never reuses the mesh of
+  the undeflected one.
+
+**Sign.** A positive deflection turns the fin right-handed about the hinge
+axis **pointing out of the body** (an axis typed pointing inwards is flipped
+first, so the sign never depends on how it was typed). For a fin at azimuth
+φ — measured in rocket axes from +X towards +Y — a positive deflection tilts
+its leading edge towards (sin φ, −cos φ, 0), and its force follows:
+
+| Fin | +δ pushes the rocket towards |
+|---|---|
+| on +Y (φ = 90°) | +X — the same way as a positive angle of attack |
+| on −Y (φ = 270°) | −X |
+| on +X (φ = 0°) | −Y |
+| on −X (φ = 180°) | +Y |
+| all four +δ | roll clockwise seen from the nose (negative M_z) |
+
+Every new mesh has one marker per fin, `WALL_FIN_1` … `WALL_FIN_N`, numbered
+by azimuth from rocket +X counter-clockwise seen from the nose. The log lists
+each with its azimuth and deflection, and the *Fin surface* box of the hinge
+offers them.
+
+### Centre of gravity, moments and signs
+
+Tick *Take moments about the centre of gravity* and give the CG in rocket
+axes: a CG 0.62 m behind the nose tip is (0, 0, −0.62). The result then
+carries, in the *Moments and loads* table:
+
+| Quantity | Meaning |
+|---|---|
+| M_x, M_y, M_z | Moment about the CG, rocket axes, N·m: M_x yaw, M_y pitch, M_z roll |
+| C_N, C_Y | F_x/(q·S) and F_y/(q·S): normal force in the pitch and the yaw plane |
+| C_m, C_n, C_l | M_y, M_x, M_z over q·S·L — pitch, yaw, roll |
+| Static margin | (z_CG − z_CP)/D in calibres: how far the centre of pressure lies behind the CG |
+| Per surface | Force and moment on the body and on every fin separately |
+
+Signs: a positive angle of attack gives a force along rocket +X, a positive
+sideslip one along +Y. A statically stable rocket has **C_m < 0** at positive
+alpha (C_m_α < 0), **C_n > 0** at positive sideslip, and a **positive static
+margin**; one to two calibres is the usual target. The CG also becomes the
+solver's moment origin, so `C_m` from the solver and from the table agree.
+
+### Averaging an oscillating solution
+
+A blunt nose — a rocket with its tip cut off — sheds vortices that a steady
+RANS solve never damps: the forces oscillate for ever and the last iteration
+is wherever the cycle happened to stop. *Average over* N iterations (in
+*Moments and stability*) replaces the last iteration with the mean of the
+last N, for the totals and for every fin, and reports the **oscillation
+amplitude** (max − min in the window) of each coefficient and of the centre
+of pressure. With averaging on, a run also counts as converged once the
+averaged drag stops changing and the averaged centre of pressure moves less
+than 1 mm over the last 200 iterations; a note says so when it was still
+moving. 500 iterations is a sensible window.
+
+### Fin deflection sweep and derivatives
+
+*Fin sweep* meshes every deflection in *Deflections* and solves every angle
+of attack in *Alphas* on it — a 2D sweep α × δ for one mesh per deflection.
+*Sweep mode* decides which fins move:
+
+| Mode | Fins and gains |
+|---|---|
+| Pitch | the fins along ±Y, +δ and −δ, so both push towards +X |
+| Yaw | the fins along ±X, so both push towards +Y |
+| Roll | all fins +δ |
+| Single | the first fin of the table |
+
+An X-configured fin set shares a pitch or yaw command between all four fins.
+Include 0 among the deflections: every deflected point then carries its
+**control increment** — the difference in force and moment against the
+undeflected run at the same alpha, with the station the control force acts
+at. A pure roll command has a moment and no force, so it has no centre of
+pressure; the result says so and reports the moment.
+
+The result is a table of derivatives, per degree and per radian: C_N_α,
+C_m_α, C_N_δ, C_m_δ, C_n_δ, C_l_δ, and for every fin C_h_α and C_h_δ
+(hinge moment over q·S·L). They are slopes of a straight line through the
+points at δ = 0 (for α) and at α = 0 (for δ). The *Fin sweep* tab plots the
+centre of pressure against alpha for each deflection and the coefficients
+against deflection; `control_sweep.csv`, `control_sweep_derivatives.csv`
+and `control_sweep.json` (for a flight simulator) are written to the sweep's
+folder.
+
+### Example study: centre of pressure, deflection, cut-off nose
+
+The question: how does the centre of pressure move with alpha, how much does
+a pitch command shift it, and how does it all change with the tip cut off?
+At 20–80 m/s the program solves incompressible (INC_RANS).
+
+1. Export the rocket from CAD with the body and the four fins as separate
+   solids. Open it, check the nose direction, and give the CG.
+2. Fill the fin table with *4 fins (+)*; set Z to the hinge station (e.g.
+   −1.12) and the point radius to the tube radius.
+3. Mesh once at zero deflection and run α = 4° at 50 m/s to check the
+   setup: the log lists four fin markers and the static margin.
+4. *Fin sweep*: mode *Pitch*, deflections `-10, -5, 0, 5, 10`, alphas
+   `0, 2, 4, 6`. The *Fin sweep* tab shows x_CP(α) for each δ; the log lists
+   C_m_α, C_m_δ and C_h_δ — the servo needs |C_h|·q·S·L at the largest
+   deflection and speed.
+5. Repeat with the blunt-nosed STEP and *Average over* 500. Compare x_CP(α)
+   and the static margin; quote the oscillation amplitude with the averaged
+   numbers.
+
 ---
 
 ## 6. Mesh
+
+### Fins, legs and rail buttons
+
+Protruding parts are not all fins. A part counts as a fin when it is shaped
+like one — a thin flat plate in a plane through the rocket axis. Landing
+legs (thin in two directions), rail buttons and pods (thin in none) stay
+with the body marker `WALL_ROCKET`, so their drag never enters a fin's
+torque. When the shape test is not enough, list one point on each fin in
+*Fin points* (rocket axes); then exactly the parts nearest those points are
+fins.
+
+Real geometry adds two meshing traps, both handled:
+
+- **Faces that close on themselves.** Gmsh cannot mesh some closed faces
+  ("Impossible to mesh periodic surface"). The body is cut along two planes
+  through its axis, and every closed face that wraps an axis of its own — a
+  leg, a launch-lug tube, a torus fillet — gets one more cut through that
+  axis. If a face still refuses, the faces are meshed one at a time to find
+  it, and only it is retried with the MeshAdapt algorithm and with healing.
+- **Narrow gaps.** Between a leg and the tube (a few millimetres) the prism
+  layers of the two walls would grow into each other. Each vertex casts a
+  ray along its marching direction; the stack may fill at most 40 % of the
+  distance to the wall opposite. Where the surface already touches itself
+  (a block lying tangentially on the tube) those triangles are frozen, and
+  a layer that still cannot be built cleanly is built with frozen vertices
+  and a warning rather than failing the mesh.
 
 ### Resolution
 
@@ -484,7 +645,11 @@ memory, and too many on a large mesh will exhaust 16 GB.
 | Forces | F_x, F_y, F_z | Components along the **rocket axes**, newtons: F_z along the nose |
 | Drag / lift / side force | | Wind-axis, newtons |
 | Centre of pressure | | Z station in rocket axes, metres (negative: behind the origin) |
-| Hinge torque | τ | Newton-metres about each hinge |
+| Hinge torque | τ | Newton-metres about each hinge, from that fin's own surface |
+| Moments | M_x, M_y, M_z | About the CG (or the solver origin), rocket axes: yaw, pitch, roll |
+| Roll / pitch / yaw coefficients | C_l, C_m, C_n | M_z, M_y, M_x over q·S·L |
+| Static margin | | Calibres, positive = stable (needs a CG) |
+| Per surface | | Force and moment on the body and on every fin |
 
 Here `q = ½ρV²` is dynamic pressure, `S` the reference area (body
 cross-section unless overridden) and `L` the reference length (body diameter
@@ -501,7 +666,7 @@ are aligned with the airflow. At zero angle of attack they coincide; at angle
 they differ by exactly that angle. Drag and lift are wind-axis quantities by
 definition.
 
-**Centre of pressure** reports `NaN` at zero angle of attack and sideslip, and whenever the transverse force is under 5 % of the axial one — that is numerical noise, and dividing moment noise by it once put the centre of pressure 5.9 m ahead of the nose. More generally it is `NaN` when there is no transverse force — at
+**Centre of pressure** with fins deflected is computed even at zero angle of attack — the side force is then the real control force. Without deflection it reports `NaN` at zero angle of attack and sideslip, and whenever the transverse force is under 5 % of the axial one — that is numerical noise, and dividing moment noise by it once put the centre of pressure 5.9 m ahead of the nose. More generally it is `NaN` when there is no transverse force — at
 zero incidence on a symmetric body there is genuinely no defined centre of
 pressure, and reporting a number would invite you to trust something
 meaningless. Run at 2–5° to get a usable value.
@@ -825,7 +990,7 @@ startup.
 
 The **AI Assistant** tab lets you say what you want in ordinary language and
 have the program do it. The assistant reaches the platform through exactly the
-same sixteen tools the MCP server exposes — it can do what you can do through
+same seventeen tools the MCP server exposes — it can do what you can do through
 the interface, and nothing else.
 
 It runs on a model of your choice through [OpenRouter](https://openrouter.ai),
