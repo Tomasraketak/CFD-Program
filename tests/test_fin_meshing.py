@@ -280,7 +280,7 @@ def test_a_surface_that_already_crosses_itself_still_gets_layers():
     assert len(front_self_intersections(points, triangles))
     result = extrude_prism_layers(points, triangles, first_height=0.01, layers=4, growth_rate=1.2)
     assert result.layers_built == 4
-    assert any("already crosses itself" in warning for warning in result.warnings)
+    assert any("the wall surface crosses itself at" in warning for warning in result.warnings)
     assert len(result.frozen_vertices)
 
 

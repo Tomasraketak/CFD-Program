@@ -558,13 +558,17 @@ def gap_thickness_limits(
     radius = search + float(radii.max())
     for begin in range(0, vertex_count, chunk):
         vertices = np.arange(begin, min(vertex_count, begin + chunk))
-        neighbours = tree.query_ball_point(points[vertices], radius)
+        neighbours = tree.query_ball_point(
+            points[vertices], radius, workers=-1, return_sorted=False
+        )
         counts = np.fromiter((len(n) for n in neighbours), dtype=np.int64, count=len(vertices))
         if not counts.sum():
             continue
         vertex = np.repeat(vertices, counts)
-        triangle = np.fromiter(
-            (t for group in neighbours for t in group), dtype=np.int64, count=int(counts.sum())
+        # Flattened list by list: a generator over every element took tens
+        # of millions of Python steps on a rocket with legs.
+        triangle = np.concatenate(
+            [np.asarray(group, dtype=np.int64) for group in neighbours if len(group)]
         )
         # Skip the vertex's own triangles; they touch it by construction.
         own = (triangles[triangle] == vertex[:, None]).any(axis=1)
@@ -639,6 +643,37 @@ def _segments_cross_triangles(
     return usable & (u >= 0.0) & (v >= 0.0) & (u + v <= 1.0) & (t >= 0.0) & (t <= 1.0)
 
 
+def _not_separated_by_planes(
+    corners: np.ndarray, first: np.ndarray, second: np.ndarray, chunk: int = 400_000
+) -> np.ndarray:
+    """Pairs neither of whose triangles lies strictly to one side of the other.
+
+    Worked through in chunks on a thread pool: NumPy releases the GIL in
+    these kernels, so a multi-core machine runs them side by side.
+    """
+    scale = float(np.abs(corners).max()) or 1.0
+    eps = 1.0e-12 * scale * scale
+
+    def one_side(tris: np.ndarray, planes: np.ndarray) -> np.ndarray:
+        normal = np.cross(planes[:, 1] - planes[:, 0], planes[:, 2] - planes[:, 0])
+        side = np.einsum("ikj,ij->ik", tris - planes[:, :1, :], normal)
+        return np.all(side > eps, axis=1) | np.all(side < -eps, axis=1)
+
+    def work(lo: int, hi: int) -> np.ndarray:
+        a = corners[first[lo:hi]]
+        b = corners[second[lo:hi]]
+        return ~(one_side(a, b) | one_side(b, a))
+
+    bounds = [(lo, min(lo + chunk, len(first))) for lo in range(0, len(first), chunk)]
+    if len(bounds) == 1:
+        return work(*bounds[0])
+    from concurrent.futures import ThreadPoolExecutor
+    import os
+
+    with ThreadPoolExecutor(max_workers=min(len(bounds), os.cpu_count() or 1)) as pool:
+        return np.concatenate(list(pool.map(lambda b: work(*b), bounds)))
+
+
 def front_self_intersections(points: np.ndarray, triangles: np.ndarray) -> np.ndarray:
     """Indices of triangles that pass through another, non-neighbouring one.
 
@@ -663,12 +698,19 @@ def front_self_intersections(points: np.ndarray, triangles: np.ndarray) -> np.nd
     tree = cKDTree(centres)
     pairs = [tree.query_pairs(2.0 * typical, output_type="ndarray")]
     largest = float(radii.max())
-    for index in np.flatnonzero(radii > typical):
-        near = np.asarray(
-            tree.query_ball_point(centres[index], radii[index] + largest), dtype=np.int64
+    big = np.flatnonzero(radii > typical)
+    if len(big):
+        # One vectorised query on every core instead of a Python loop of
+        # one query per large triangle (a second per call on a legged rocket).
+        found = tree.query_ball_point(
+            centres[big], radii[big] + largest, workers=-1, return_sorted=False
         )
-        near = near[near != index]
-        pairs.append(np.column_stack([np.full(len(near), index), near]))
+        lengths = np.fromiter((len(f) for f in found), dtype=np.int64, count=len(found))
+        if lengths.sum():
+            near = np.concatenate([np.asarray(f, dtype=np.int64) for f in found if len(f)])
+            owner = np.repeat(big, lengths)
+            mask = near != owner
+            pairs.append(np.column_stack([owner[mask], near[mask]]))
     pairs = np.concatenate([p for p in pairs if len(p)] or [np.empty((0, 2), np.int64)])
     if not len(pairs):
         return np.empty(0, dtype=np.int64)
@@ -676,6 +718,15 @@ def front_self_intersections(points: np.ndarray, triangles: np.ndarray) -> np.nd
     reach = np.linalg.norm(centres[first] - centres[second], axis=1)
     keep = reach <= radii[first] + radii[second]
     first, second = first[keep], second[keep]
+    # Cheap rejection before the edge tests: two triangles cannot meet when
+    # all of one lies strictly on one side of the other's plane. On a front
+    # that is mostly smooth this drops nearly every candidate pair, and the
+    # edge tests were most of the time a prism stack took.
+    if len(first):
+        survivors = _not_separated_by_planes(corners, first, second)
+        first, second = first[survivors], second[survivors]
+    if not len(first):
+        return np.empty(0, dtype=np.int64)
     matches = triangles[first][:, :, None] == triangles[second][:, None, :]
     shared_count = matches.any(axis=2).sum(axis=1)
 
@@ -880,10 +931,15 @@ def extrude_prism_layers(
     if len(pre_existing):
         held = _grow_ring(np.unique(march_triangles[pre_existing]), adjacency)
         frozen[held] = True
+        centres = points[march_triangles[pre_existing]].mean(axis=1)
+        stations = sorted({int(round(x * 100.0)) * 10 for x in centres[:, 0]})
+        where = ", ".join(f"{mm} mm" for mm in stations[:6])
         warnings.append(
-            f"the wall surface already crosses itself at {len(pre_existing)} "
-            f"triangles (a tangential contact or a sliver gap); {len(held)} "
-            "vertices there are frozen and get no boundary layer"
+            f"handled, meshing continued: the wall surface crosses itself at "
+            f"{len(pre_existing)} triangles ({where} from the nose; a "
+            f"tangential contact or a sliver gap), and the {len(held)} vertices "
+            "there get no boundary layer. A local detail, not a reason to stop: "
+            "forces are affected only if it lies on a fin"
         )
 
     # Narrow gaps: cap each vertex's stack at a fraction of the distance to
