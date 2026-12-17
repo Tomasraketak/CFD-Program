@@ -32,7 +32,7 @@ from pathlib import Path
 
 import numpy as np
 
-from backend.runner import RunOutcome, SolverRunner, SolverTimeoutError
+from backend.runner import RunOutcome, SolverFailedError, SolverRunner, SolverTimeoutError
 from backend.mesh_info import read_mesh_info
 from backend.su2_config import (
     INCOMPRESSIBLE_MACH_MAX,
@@ -448,6 +448,36 @@ def dimensionalise(
 # ---------------------------------------------------------------------------
 
 
+def _repair_mesh_once(mesh_path: Path) -> str | None:
+    """Repair a mesh SU2 would stop on, once per file, and say what changed.
+
+    Meshes written by older versions can carry nodes or boundary faces that
+    no cell uses; SU2 then stops with "Mismatch between NPOIN and number of
+    points" on one rank and crashes (0xc0000005) on several. The check reads
+    the whole file, so a marker next to it records that it was done.
+    """
+    marker = mesh_path.with_name(mesh_path.name + ".checked")
+    if marker.is_file() and marker.stat().st_mtime >= mesh_path.stat().st_mtime:
+        return None
+    from backend.su2_mesh import repair_su2_file
+
+    try:
+        removed_nodes, removed_faces = repair_su2_file(mesh_path)
+    except Exception:  # noqa: BLE001 - an unreadable file is SU2's to report
+        return None
+    try:
+        marker.write_text("ok\n", encoding="ascii")
+    except OSError:
+        pass
+    if removed_nodes or removed_faces:
+        return (
+            f"mesh repaired before solving: removed {removed_nodes} node(s) and "
+            f"{removed_faces} boundary face(s) that no cell uses (SU2 stops or "
+            "crashes on them)"
+        )
+    return None
+
+
 def run_aero_case(
     request: AeroRunRequest,
     mesh_path: Path | str,
@@ -498,13 +528,16 @@ def run_aero_case(
     if not mesh_path.is_file():
         raise AeroSolverError(f"mesh file not found: {mesh_path}")
 
-    local_mesh = working_directory / mesh_path.name
-    if mesh_path.resolve() != local_mesh.resolve():
-        local_mesh.write_bytes(mesh_path.read_bytes())
-
     solver = request.solver
     started = time.perf_counter()
     notes: list[str] = []
+    repair_note = _repair_mesh_once(mesh_path)
+    if repair_note:
+        notes.append(repair_note)
+
+    local_mesh = working_directory / mesh_path.name
+    if mesh_path.resolve() != local_mesh.resolve():
+        local_mesh.write_bytes(mesh_path.read_bytes())
     mesh_info = read_mesh_info(mesh_path)
     declared = wall_markers_of_mesh(local_mesh)
     has_symmetry = _mesh_has_symmetry(local_mesh)
@@ -554,6 +587,26 @@ def run_aero_case(
         )
         stage = run_stage(solver, CONFIG_FILENAME, allow_early_stop=True)
         startup_retried = True
+    except SolverFailedError as error:
+        # SU2 crashing while it distributes the partitions (MS-MPI reports
+        # 0xc0000005 and "process exited without calling finalize") is a
+        # crash, not an error SU2 explains; on the operator's machine it hit
+        # every angle of a study. A single process skips the partitioning,
+        # so one retry on one rank turns a lost case into a slower one. An
+        # error SU2 itself reports ("Error in ...") is the case's and stands.
+        ranks = int(solver.mpi_ranks or 1)
+        if ranks <= 1 or _reported_iterations(error.tail) or _su2_reported_error(error.tail):
+            raise
+        message = (
+            f"SU2 crashed on {ranks} MPI processes before its first iteration "
+            f"(exit status {error.return_code}); it was run again on one "
+            "process, which is slower but avoids the parallel partitioning."
+        )
+        _announce(on_line, "retry", message)
+        solver = solver.model_copy(update={"mpi_ranks": 1})
+        stage = run_stage(solver, CONFIG_FILENAME, allow_early_stop=True)
+        notes.append(message)
+        startup_retried = True
     else:
         startup_retried = False
 
@@ -564,13 +617,14 @@ def run_aero_case(
                 "rescue is disabled; lower the CFL number, turn off MUSCL "
                 "reconstruction, or refine the mesh."
             )
-        stage, notes = _rescue(
+        stage, rescue_notes = _rescue(
             request=request,
             first_attempt=stage,
             working_directory=working_directory,
             run_stage=run_stage,
             on_line=on_line,
         )
+        notes.extend(rescue_notes)
 
     wall_time = time.perf_counter() - started
     parser = stage.parser
@@ -901,6 +955,11 @@ def replace(solver: SolverParams, **changes) -> SolverParams:
     themselves.
     """
     return SolverParams(**{**solver.model_dump(), **changes})
+
+
+def _su2_reported_error(tail) -> bool:
+    """Whether SU2 itself explained the failure (an "Error in ..." block)."""
+    return any("Error in" in line or "Error Exit" in line for line in tail)
 
 
 def _announce(on_line: callable | None, stage: str, message: str) -> None:

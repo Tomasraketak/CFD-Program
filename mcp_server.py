@@ -34,6 +34,7 @@ from backend.thermal_solver import (
     estimate_sensor_bias,
     run_thermal_case,
 )
+from core.version import program_revision
 from core.frames import AXIS_CONVENTION, Frame
 from core.models import (
     AeroRunRequest,
@@ -168,6 +169,9 @@ def _error(message: str, **extra: Any) -> dict[str, Any]:
     """A structured failure an agent can act on rather than a raw traceback."""
     payload: dict[str, Any] = {"ok": False, "error": message}
     payload.update(extra)
+    # When the operator sends a failure back, this says whether a fix was
+    # already in the version they ran.
+    payload.setdefault("program_revision", program_revision())
     return payload
 
 
@@ -262,36 +266,41 @@ def _setup_key(geometry_key: Any, aoa_deg: float | None, sideslip_deg: float | N
     return json.dumps([geometry_key, angles])
 
 
-def _same_sense(requested: float, approved: float) -> bool:
-    """An approved angle covers a requested one of the same sign, and zero."""
-    if abs(requested) < 1.0e-9:
-        return True
-    return requested * approved > 0.0
+def _orientation_of(geometry_key: Any) -> Any:
+    """The part of a geometry key the operator actually checks in a preview.
+
+    That is which way the nose points, what the model pitches about and what
+    kind of body it is -- not the file name, a fin deflection or the angle.
+    """
+    if not isinstance(geometry_key, list) or len(geometry_key) < 4:
+        return None
+    return json.dumps(geometry_key[1:4])
 
 
 def _setup_confirmed(geometry_key: Any, aoa_deg: float | None, sideslip_deg: float | None) -> bool:
-    if aoa_deg is not None:
-        if _setup_key(geometry_key, aoa_deg, sideslip_deg) in _confirmed_setups:
+    # The operator answers one picture: where the air comes from and what the
+    # model tilts about. Asking again for every angle, every sign, the
+    # comparison file without legs or a deflected fin made the assistant
+    # stop a dozen times in one study, and the operator asked for the first
+    # approval to stand. So once a preview has been approved, any setup that
+    # orients the model the same way -- same nose direction, pitch axis and
+    # body kind -- is approved too, whatever the file, angle or deflection.
+    # A changed orientation (the operator said "the nose is the other end")
+    # is a new key and still needs its own picture.
+    if _setup_key(geometry_key, aoa_deg, sideslip_deg) in _confirmed_setups:
+        return True
+    if geometry_key is None:
+        # A mesh from an older version that kept no key: an approval of
+        # anything in this conversation is the best that can be said of it.
+        return bool(_confirmed_setups)
+    orientation = _orientation_of(geometry_key)
+    for key in _confirmed_setups:
+        stored_geometry, _angles = json.loads(key)
+        if stored_geometry == geometry_key:
             return True
-        # What the operator checks in a preview is the sense of the flow:
-        # which end the air meets and which way a positive angle tilts the
-        # model. Once they have approved alpha = 4, alpha = 2 or 6 tilts the
-        # same way by a different amount, and asking again for every angle
-        # of a sweep only made the assistant stop three times for nothing.
-        # A new sign (alpha = -4) is a new direction and still needs a look.
-        prefix = json.dumps(geometry_key)
-        for key in _confirmed_setups:
-            stored_geometry, angles = json.loads(key)
-            if json.dumps(stored_geometry) != prefix or angles is None:
-                continue
-            if _same_sense(float(aoa_deg), angles[0]) and _same_sense(
-                float(sideslip_deg or 0.0), angles[1]
-            ):
-                return True
-        return False
-    # For meshing only the geometry matters: any approved angle will do.
-    prefix = json.dumps([geometry_key, None])[:-5]
-    return any(key.startswith(prefix) for key in _confirmed_setups)
+        if orientation is not None and _orientation_of(stored_geometry) == orientation:
+            return True
+    return False
 
 
 def _orientation_gate(
@@ -699,6 +708,7 @@ def set_geometry_and_mesh(
     store.write_json(record.record_id, "mesh_result.json", result)
 
     return _ok(
+        program_revision=program_revision(),
         mesh_id=record.record_id,
         mesh_path=str(record.path("mesh.su2")),
         step_file_path=step_file_path,
