@@ -1626,12 +1626,22 @@ def generate_mesh(
     # failed surface mesh, and the loop below runs up to five times, so the
     # answer is remembered rather than rediscovered on every attempt.
     needs_split = False
+    history: list[tuple[float, int]] = []
 
     for iteration in range(request.mesh.max_targeting_iterations + 1):
         attempts = iteration + 1
         notify(f"meshing attempt {attempts} (size scale {size_scale:.3f})")
         try:
-            attempt = _mesh_once(request, size_scale, notify, split=needs_split)
+            # While further attempts remain, an attempt that misses the band
+            # is thrown away, so it is not worth optimising.
+            last = iteration == request.mesh.max_targeting_iterations
+            attempt = _mesh_once(
+                request,
+                size_scale,
+                notify,
+                split=needs_split,
+                optimise_band=None if last else (band_low, band_high),
+            )
         except MeshPipelineError as error:
             if best is None:
                 raise
@@ -1656,12 +1666,30 @@ def generate_mesh(
         if iteration == request.mesh.max_targeting_iterations:
             break
 
-        # Cell count scales roughly with size^-3, so correct the size by the
-        # cube root of the miss. Damped, because the boundary-layer prisms do
-        # not follow that law and would otherwise drive an overshoot.
-        ratio = (cells / target_cells) ** (1.0 / 3.0)
+        notify(
+            f"attempt {attempts}: {cells} cells, outside the target band "
+            f"{band_low}-{band_high}"
+        )
+        history.append((size_scale, cells))
+        # Every attempt is a full mesh (minutes on a detailed body), so the
+        # next size is aimed as well as the attempts so far allow. With two
+        # attempts behind us, the slope of log(cells) against log(size) is
+        # measured rather than assumed: the boundary-layer prisms do not
+        # follow the volumetric size^-3 law, and assuming it took three or
+        # four attempts on a rocket with legs where one correction would do.
+        exponent = -3.0
+        if len(history) >= 2:
+            (s0, c0), (s1, c1) = history[-2], history[-1]
+            if s0 != s1 and c0 > 0 and c1 > 0:
+                measured = math.log(c1 / c0) / math.log(s1 / s0)
+                if -4.0 <= measured <= -0.5:
+                    exponent = measured
+        step = (target_cells / cells) ** (1.0 / exponent)
+        if len(history) < 2:
+            # First correction: damped, because the law is only a guess.
+            step = step**0.85
         size_scale = float(
-            np.clip(size_scale * ratio**0.85, _MIN_SIZE_SCALE, _MAX_SIZE_SCALE)
+            np.clip(size_scale * step, _MIN_SIZE_SCALE, _MAX_SIZE_SCALE)
         )
 
     if best is None:  # pragma: no cover - loop always runs once
@@ -2367,7 +2395,11 @@ def _failing_faces(face_tags: list[int]) -> list[int]:
 
 
 def _mesh_once(
-    request: MeshRequest, size_scale: float, notify: callable, split: bool = False
+    request: MeshRequest,
+    size_scale: float,
+    notify: callable,
+    split: bool = False,
+    optimise_band: tuple[int, int] | None = None,
 ) -> dict:
     """Run one complete meshing attempt at a given characteristic size.
 
@@ -2417,7 +2449,8 @@ def _mesh_once(
         # the farfield is meshed against the outer layer rather than the body.
         try:
             tet_points, tets, farfield_triangles, shell_indices = _mesh_farfield(
-                request, metrics, prisms, notify, size_scale
+                request, metrics, prisms, notify, size_scale,
+                optimise_band=optimise_band,
             )
             break
         except MeshPipelineError as error:
@@ -2564,8 +2597,14 @@ def _mesh_farfield(
     prisms: PrismLayerResult,
     notify: callable,
     size_scale: float = 1.0,
+    optimise_band: tuple[int, int] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Tetrahedralise between the prism outer shell and the farfield."""
+    """Tetrahedralise between the prism outer shell and the farfield.
+
+    ``optimise_band``: when given, the Netgen pass is skipped if the cell
+    count already misses this band -- the targeting loop will discard the
+    attempt, and the optimiser is the slowest single step of a mesh.
+    """
     offset = prisms.layers_built * prisms.wall_node_count
     shell_points = prisms.points[offset:]
     shell_triangles = prisms.outer_triangles - offset
@@ -2614,7 +2653,20 @@ def _mesh_farfield(
                 f"farfield tetrahedralisation failed: {error}"
             ) from error
 
-        if request.mesh.optimize_netgen:
+        optimise = request.mesh.optimize_netgen
+        if optimise and optimise_band is not None:
+            element_types, element_tags, _ = gmsh.model.mesh.getElements(3)
+            tet_count = sum(
+                len(tags) for kind, tags in zip(element_types, element_tags) if kind == _GMSH_TETRA
+            )
+            estimate = tet_count + prisms.wedge_count
+            if not optimise_band[0] <= estimate <= optimise_band[1]:
+                optimise = False
+                notify(
+                    f"about {estimate} cells, outside the target band: skipping "
+                    "the optimiser for this attempt"
+                )
+        if optimise:
             try:
                 with _timed(notify, "optimising the tetrahedra"):
                     gmsh.model.mesh.optimize("Netgen")

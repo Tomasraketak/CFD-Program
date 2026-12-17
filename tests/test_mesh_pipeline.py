@@ -730,7 +730,7 @@ def test_a_self_crossing_prism_shell_is_retried_with_fewer_layers(monkeypatch, t
     real = pipeline._mesh_farfield
     layers_seen: list[int] = []
 
-    def rejects_the_first_shell(request, metrics, prisms, notify, size_scale=1.0):
+    def rejects_the_first_shell(request, metrics, prisms, notify, size_scale=1.0, **_):
         layers_seen.append(prisms.layers_requested)
         if len(layers_seen) == 1:
             raise MeshPipelineError(
@@ -755,7 +755,7 @@ def test_other_farfield_failures_are_not_retried(monkeypatch, tmp_path):
 
     calls = {"n": 0}
 
-    def broken(request, metrics, prisms, notify, size_scale=1.0):
+    def broken(request, metrics, prisms, notify, size_scale=1.0, **_):
         calls["n"] += 1
         raise MeshPipelineError("farfield tetrahedralisation failed: out of memory")
 

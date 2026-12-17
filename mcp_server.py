@@ -262,9 +262,33 @@ def _setup_key(geometry_key: Any, aoa_deg: float | None, sideslip_deg: float | N
     return json.dumps([geometry_key, angles])
 
 
+def _same_sense(requested: float, approved: float) -> bool:
+    """An approved angle covers a requested one of the same sign, and zero."""
+    if abs(requested) < 1.0e-9:
+        return True
+    return requested * approved > 0.0
+
+
 def _setup_confirmed(geometry_key: Any, aoa_deg: float | None, sideslip_deg: float | None) -> bool:
     if aoa_deg is not None:
-        return _setup_key(geometry_key, aoa_deg, sideslip_deg) in _confirmed_setups
+        if _setup_key(geometry_key, aoa_deg, sideslip_deg) in _confirmed_setups:
+            return True
+        # What the operator checks in a preview is the sense of the flow:
+        # which end the air meets and which way a positive angle tilts the
+        # model. Once they have approved alpha = 4, alpha = 2 or 6 tilts the
+        # same way by a different amount, and asking again for every angle
+        # of a sweep only made the assistant stop three times for nothing.
+        # A new sign (alpha = -4) is a new direction and still needs a look.
+        prefix = json.dumps(geometry_key)
+        for key in _confirmed_setups:
+            stored_geometry, angles = json.loads(key)
+            if json.dumps(stored_geometry) != prefix or angles is None:
+                continue
+            if _same_sense(float(aoa_deg), angles[0]) and _same_sense(
+                float(sideslip_deg or 0.0), angles[1]
+            ):
+                return True
+        return False
     # For meshing only the geometry matters: any approved angle will do.
     prefix = json.dumps([geometry_key, None])[:-5]
     return any(key.startswith(prefix) for key in _confirmed_setups)
@@ -849,6 +873,23 @@ def preview_orientation(
 # Tool 2: aerodynamic simulation
 # ---------------------------------------------------------------------------
 
+def _ranks(requested: int | None) -> int:
+    """MPI ranks for a solve: the operator's number, else this machine's.
+
+    The tools used to default to 10 whatever the computer: a 16- or 24-thread
+    machine ran at half speed, a 4-core laptop oversubscribed. The default
+    now comes from the settings, which start at the logical cores minus two.
+    """
+    if requested:
+        return int(requested)
+    try:
+        return max(1, int(load_settings(_store().root, refresh=True).default_mpi_ranks))
+    except Exception:  # noqa: BLE001 - fall back to the hardware
+        from core.platform_env import recommended_mpi_ranks
+
+        return recommended_mpi_ranks()
+
+
 def _iteration_limit() -> int:
     """The operator's iteration limit (AI Assistant tab, or update_settings)."""
     try:
@@ -988,7 +1029,7 @@ def run_aerodynamic_simulation(
     reference_length_m: float | None = None,
     moment_origin: list[float] | None = None,
     pivot_height_m: float | None = None,
-    mpi_ranks: int = 10,
+    mpi_ranks: int | None = None,
     max_iterations: int | None = None,
     convergence_residual: float = -5.0,
     turbulence_model: str = "SST",
@@ -1049,7 +1090,8 @@ def run_aerodynamic_simulation(
     reference_area_m2, reference_length_m, moment_origin:
         Override the values measured from the CAD.
     mpi_ranks:
-        MPI ranks for the solver; 10 suits a 6-core/12-thread machine.
+        MPI ranks for the solver. Leave it out: it defaults to this
+        machine's logical cores minus two (the operator's setting).
     max_iterations, convergence_residual, turbulence_model:
         convergence_residual is the drop in log10 RMS[Rho] from its peak.
         max_iterations defaults to the operator's iteration limit
@@ -1097,7 +1139,7 @@ def run_aerodynamic_simulation(
                 altitude_m=altitude_m,
             ),
             solver=SolverParams(
-                mpi_ranks=mpi_ranks,
+                mpi_ranks=_ranks(mpi_ranks),
                 max_iterations=max_iterations or _iteration_limit(),
                 convergence_residual=convergence_residual,
                 turbulence_model=turbulence_model,
@@ -1250,7 +1292,7 @@ def run_sensor_thermal_simulation(
     roof_emissivity: float = 0.85,
     sensor_power_w: float = 1.0e-3,
     analytic_only: bool = False,
-    mpi_ranks: int = 10,
+    mpi_ranks: int | None = None,
 ) -> dict[str, Any]:
     """Predict the BMP580 reading and its bias.
 
@@ -1330,7 +1372,7 @@ def run_sensor_thermal_simulation(
             mesh_path=mesh_path,
             working_directory=record.directory,
             runner=_runner(),
-            solver=SolverParams(mpi_ranks=mpi_ranks),
+            solver=SolverParams(mpi_ranks=_ranks(mpi_ranks)),
             sim_id=record.record_id,
         )
     except Exception as error:
@@ -2340,7 +2382,7 @@ def run_parametric_sweep_tool(
     values: list[float] | None = None,
     fixed_params: dict[str, Any] | None = None,
     hinge_axes: list[dict[str, Any]] | None = None,
-    mpi_ranks: int = 10,
+    mpi_ranks: int | None = None,
     stop_on_error: bool = False,
     pivot_height_m: float | None = None,
     cg_rocket_m: list[float] | None = None,
@@ -2403,7 +2445,7 @@ def run_parametric_sweep_tool(
                 altitude_m=float(fixed.get("altitude_m", 0.0)),
             ),
             solver=SolverParams(
-                mpi_ranks=mpi_ranks,
+                mpi_ranks=_ranks(mpi_ranks),
                 max_iterations=int(fixed.get("max_iterations") or _iteration_limit()),
             ),
             reference=ReferenceValues(
@@ -2474,7 +2516,7 @@ def run_fin_deflection_sweep(
     sideslip_deg: float = 0.0,
     altitude_m: float = 0.0,
     cg_rocket_m: list[float] | None = None,
-    mpi_ranks: int = 10,
+    mpi_ranks: int | None = None,
     max_iterations: int | None = None,
     averaging_window_iterations: int = 0,
     stop_on_error: bool = False,
@@ -2551,7 +2593,7 @@ def run_fin_deflection_sweep(
                 altitude_m=altitude_m,
             ),
             solver=SolverParams(
-                mpi_ranks=mpi_ranks,
+                mpi_ranks=_ranks(mpi_ranks),
                 max_iterations=max_iterations or _iteration_limit(),
                 averaging_window_iterations=averaging_window_iterations,
             ),
@@ -2802,7 +2844,7 @@ def save_project(
     sideslip_deg: float = 0.0,
     altitude_m: float = 0.0,
     hinge_axes: list[dict[str, Any]] | None = None,
-    mpi_ranks: int = 10,
+    mpi_ranks: int | None = None,
     sweep_parameter: str = "mach",
     sweep_values: list[float] | None = None,
     thermal: dict[str, Any] | None = None,
@@ -2878,7 +2920,7 @@ def save_project(
             sideslip_deg=sideslip_deg,
             altitude_m=altitude_m,
         )
-        project.solver = SolverParams(mpi_ranks=mpi_ranks)
+        project.solver = SolverParams(mpi_ranks=_ranks(mpi_ranks))
         project.hinge_axes = _hinge_axes(hinge_axes)
         project.sweep = SweepSettings(
             parameter=sweep_parameter,

@@ -266,12 +266,33 @@ Working rules:
   cfl_growth 1.05 and a low cfl_max such as 10. A low cfl_number alone is
   not a low CFL, because the adaptive ramp decides where it goes.
 - Before meshing or solving a setup the operator has not seen -- a new file,
-  a changed nose direction, body kind or tilt axis, or a new angle of attack
-  or sideslip -- call preview_orientation with exactly those settings (once
-  per angle you will run), say in a sentence what the picture shows, ask the
-  operator whether the air direction and tilt axis are what they want, and
-  end your turn. The meshing and solving tools refuse until they have
+  a changed nose direction, body kind or tilt axis, or an angle of attack or
+  sideslip of a new SIGN -- call preview_orientation with those settings,
+  say in a sentence what the picture shows, ask the operator whether the
+  air direction and tilt axis are what they want, and end your turn. One
+  approved preview covers every angle of the same sign and zero: after
+  alpha = 4 is approved, run 0, 2 and 6 without asking again (only -4 would
+  need a new look). For a sweep or a list of angles, preview the largest
+  one once. The meshing and solving tools refuse until the operator has
   answered. If they correct something, change it and preview again.
+- When the operator gives you a multi-step plan, carry it through without
+  stopping between steps for confirmation; stop only on ok: false, on
+  missing information you cannot work out (a file that does not exist, the
+  centre of gravity), or where the plan itself says to stop. Ask for
+  everything you will need in ONE message, up front, not one item per turn.
+- Mesh notes are mostly informational. Frozen vertices, capped layers,
+  "handled, meshing continued: the wall surface crosses itself at ... mm",
+  dropped orphan nodes and welded cracks are repairs the mesher already
+  made; mention them in a line and carry on. A finished mesh (ok: true) is
+  usable. min_quality is the single worst prism and is always small on a
+  detailed body; judge the mesh by poor_prism_count as a share of the cells
+  (below ~1 % is fine), not by min_quality. Only "within_target_band":
+  false and a crossing ON A FIN deserve a warning.
+- A centre of gravity given as a positive distance ("0.62 m", "620 mm
+  behind the nose") is cg_rocket_m [0, 0, -0.62]: the rocket frame has the
+  nose at the origin and the tail at negative z. Do not ask about the sign.
+- Use the machine: leave mpi_ranks out (it defaults to the cores this
+  computer has) unless the operator names a number.
 - Models can be rockets or fins. A body whose longest side is more than 3.5
   times each of the others is a rocket; a thin plate is a fin, referenced to
   its chord and planform area. get_active_geometry says which, and for a fin

@@ -106,6 +106,22 @@ def test_a_different_angle_is_a_new_setup(mesh_id, monkeypatch, store):
     )["ok"]
 
 
+def test_one_approved_angle_covers_the_others_of_the_same_sign(mesh_id, monkeypatch, store):
+    """An alpha sweep needs one look at the tilt direction, not one per angle."""
+    preview_mesh(mesh_id, monkeypatch, store, aoa_deg=4.0)
+    server.acknowledge_orientation_previews()
+    for aoa in (0.0, 2.0, 6.0):
+        assert server.run_aerodynamic_simulation(
+            mesh_id=mesh_id, velocity_val=0.3, aoa_deg=aoa
+        )["ok"], aoa
+    assert not server.run_aerodynamic_simulation(
+        mesh_id=mesh_id, velocity_val=0.3, aoa_deg=-4.0
+    )["ok"]
+    assert not server.run_aerodynamic_simulation(
+        mesh_id=mesh_id, velocity_val=0.3, aoa_deg=4.0, sideslip_deg=-2.0
+    )["ok"]
+
+
 def test_meshing_waits_for_the_approved_geometry(tmp_path, monkeypatch):
     seen = capture_geometry(monkeypatch)
     step = loaded_rocket(tmp_path)

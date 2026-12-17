@@ -62,8 +62,8 @@ def gmsh_session(
         Gmsh ``General.Terminal``/``General.Verbosity`` level. Defaults to
         errors-only so solver logs stay readable.
     threads:
-        Number of threads for the meshing kernels. ``None`` leaves the Gmsh
-        default in place.
+        Number of threads for the meshing kernels; 0 uses every core.
+        ``None`` leaves the Gmsh default (one thread) in place.
 
     Yields
     ------
@@ -77,9 +77,17 @@ def gmsh_session(
         try:
             gmsh.option.setNumber("General.Terminal", 1 if verbosity >= 2 else 0)
             gmsh.option.setNumber("General.Verbosity", verbosity)
-            if threads is not None and threads > 0:
-                gmsh.option.setNumber("General.NumThreads", threads)
-                gmsh.option.setNumber("Mesh.MaxNumThreads3D", threads)
+            if threads is not None and threads >= 0:
+                # 0 means every core: Gmsh's own default is a single thread,
+                # which left a 12-thread machine meshing on one core.
+                count = threads or _all_cores()
+                gmsh.option.setNumber("General.NumThreads", count)
+                gmsh.option.setNumber("Mesh.MaxNumThreads1D", 1)
+                gmsh.option.setNumber("Mesh.MaxNumThreads2D", 1)
+                gmsh.option.setNumber("Mesh.MaxNumThreads3D", count)
+                # OCCParallel stays off: with it on, the OpenCASCADE booleans
+                # crashed the process on the fin test models.
+                gmsh.option.setNumber("Geometry.OCCParallel", 0)
             gmsh.model.add(model_name)
             yield
         finally:
@@ -94,6 +102,13 @@ def gmsh_session(
                     gmsh.finalize()
                 except Exception:  # pragma: no cover - best-effort cleanup
                     pass
+
+
+def _all_cores() -> int:
+    """Logical processors this process may use."""
+    from core.platform_env import cpu_count
+
+    return max(1, cpu_count())
 
 
 def is_active() -> bool:
