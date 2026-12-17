@@ -20,6 +20,7 @@ from typing import Any
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from core.version import program_revision
 from core.models import (
     ReferenceValues,
     ANGLE_LIMIT_DEG,
@@ -2374,7 +2375,7 @@ class MainWindow(QtWidgets.QMainWindow):
         """Show the project name and file in the title bar."""
         name = self.project.metadata.name
         location = self.project_path.name if self.project_path else "unsaved"
-        self.setWindowTitle(f"{name} - {location} - {APP_NAME}")
+        self.setWindowTitle(f"{name} - {location} - {APP_NAME} ({program_revision()})")
 
     def new_project(self) -> None:
         """Discard the current project and start a fresh one."""

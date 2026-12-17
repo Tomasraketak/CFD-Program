@@ -184,6 +184,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--json", action="store_true", help="machine-readable output for --check"
     )
     parser.add_argument(
+        "--no-update",
+        action="store_true",
+        help="start --gui without pulling the latest version first",
+    )
+    parser.add_argument(
         "--output", type=Path, default=None, help="output directory for --demo"
     )
     return parser
@@ -201,6 +206,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.demo:
         return run_demo(args.output)
     if args.gui:
+        if not args.no_update:
+            from core.updater import update_and_restart
+
+            restarted = update_and_restart(["--gui"])
+            if restarted is not None:
+                return restarted
         return launch_gui()
 
     # No mode given: show the environment and the available modes.

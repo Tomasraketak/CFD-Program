@@ -234,6 +234,14 @@ and needs no terminal at all.
 
 ### Update
 
+**Automatic.** Starting the program with `AeroThermalStudio.bat` or the
+desktop icon (`python run_app.py --gui`) first runs `git pull --ff-only`;
+when something changed it runs `setup_env.py` if the packages or SU2 setup
+changed, then starts the new version. The window title shows the version
+(short commit). Offline, with local edits or in a ZIP download it starts the
+version that is there. `--no-update` skips the check.
+
+
 **The one-line shortcut**, once the program is installed in
 `%USERPROFILE%\CFD-Program`. Paste it into a *Command Prompt* (`cmd`, not
 PowerShell — `cd /d`, `&&` and `call` are cmd syntax): it pulls the latest
