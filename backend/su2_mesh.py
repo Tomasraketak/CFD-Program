@@ -440,3 +440,72 @@ def read_su2_header(path: Path | str) -> Mapping[str, object]:
         "node_count": node_count,
         "markers": markers,
     }
+
+
+def read_su2_mesh(path: Path | str) -> SU2Mesh:
+    """Read a ``.su2`` file this platform wrote back into an :class:`SU2Mesh`."""
+    path = Path(path)
+    with path.open("r", encoding="ascii") as handle:
+        lines = handle.read().split("\n")
+    position = 0
+
+    def keyword(name: str) -> str:
+        nonlocal position
+        while position < len(lines):
+            stripped = lines[position].strip()
+            position += 1
+            if stripped.startswith(name):
+                return stripped.split("=", 1)[1].strip()
+        raise MeshAssemblyError(f"{path.name}: {name} not found")
+
+    def elements(count: int, with_index: bool) -> dict[int, list[list[int]]]:
+        nonlocal position
+        grouped: dict[int, list[list[int]]] = {}
+        for line in lines[position : position + count]:
+            values = [int(v) for v in line.split()]
+            element_type = values[0]
+            nodes = NODES_PER_ELEMENT[element_type]
+            grouped.setdefault(element_type, []).append(values[1 : 1 + nodes])
+        position += count
+        return grouped
+
+    dimension = int(keyword("NDIME="))
+    cell_total = int(keyword("NELEM="))
+    cells = elements(cell_total, with_index=True)
+    node_total = int(keyword("NPOIN=").split()[0])
+    points = np.array(
+        [line.split()[:3] for line in lines[position : position + node_total]], dtype=float
+    ).reshape(-1, 3)
+    position += node_total
+    mesh = SU2Mesh(points=points, dimension=dimension)
+    for element_type, rows in cells.items():
+        mesh.add_volume(element_type, np.asarray(rows, dtype=np.int64))
+    marker_total = int(keyword("NMARK="))
+    for _ in range(marker_total):
+        name = keyword("MARKER_TAG=")
+        count = int(keyword("MARKER_ELEMS="))
+        for element_type, rows in elements(count, with_index=False).items():
+            mesh.add_marker(name, element_type, np.asarray(rows, dtype=np.int64))
+    return mesh
+
+
+def repair_su2_file(path: Path | str) -> tuple[int, int]:
+    """Make an existing ``.su2`` file loadable by SU2, in place.
+
+    Drops nodes no cell uses and boundary faces that belong to no cell, the
+    two things SU2 stops on ("Mismatch between NPOIN and number of points
+    listed in mesh file", or a crash while it distributes the partitions).
+    Meshes written before the mesher did this itself are repaired when they
+    are solved, so the operator does not have to remesh.
+
+    Returns
+    -------
+    tuple
+        Nodes removed and boundary faces removed; ``(0, 0)`` leaves the file
+        untouched.
+    """
+    mesh = read_su2_mesh(path)
+    removed_nodes, removed_faces = mesh.drop_unused_nodes()
+    if removed_nodes or removed_faces:
+        mesh.write(path)
+    return removed_nodes, removed_faces

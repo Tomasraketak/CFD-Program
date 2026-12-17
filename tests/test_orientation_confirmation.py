@@ -97,28 +97,41 @@ def test_showing_the_picture_is_not_enough_the_operator_must_answer(mesh_id, mon
     assert answered["ok"] is True, answered
 
 
-def test_a_different_angle_is_a_new_setup(mesh_id, monkeypatch, store):
-    preview_mesh(mesh_id, monkeypatch, store, aoa_deg=0.0)
+def test_one_approval_covers_every_angle_of_the_study(mesh_id, monkeypatch, store):
+    """The operator asked for the first approval to stand for the whole study.
+
+    One picture shows where the air comes from and what the model tilts
+    about; a sweep over alpha, a negative angle or a sideslip of the same
+    setup is the same orientation, and asking again for each made the
+    assistant stop a dozen times in one study.
+    """
+    preview_mesh(mesh_id, monkeypatch, store, aoa_deg=6.0)
     server.acknowledge_orientation_previews()
-    assert server.run_aerodynamic_simulation(mesh_id=mesh_id, velocity_val=0.3)["ok"]
-    assert not server.run_aerodynamic_simulation(
-        mesh_id=mesh_id, velocity_val=0.3, aoa_deg=5.0
-    )["ok"]
+    for aoa, beta in ((0.0, 0.0), (2.0, 0.0), (4.0, 0.0), (-4.0, 0.0), (4.0, -2.0)):
+        assert server.run_aerodynamic_simulation(
+            mesh_id=mesh_id, velocity_val=0.3, aoa_deg=aoa, sideslip_deg=beta
+        )["ok"], (aoa, beta)
 
 
-def test_one_approved_angle_covers_the_others_of_the_same_sign(mesh_id, monkeypatch, store):
-    """An alpha sweep needs one look at the tilt direction, not one per angle."""
+def test_the_approval_carries_to_another_file_oriented_the_same_way(
+    mesh_id, monkeypatch, store
+):
+    """The comparison model without legs sits in the same frame: no new look."""
     preview_mesh(mesh_id, monkeypatch, store, aoa_deg=4.0)
     server.acknowledge_orientation_previews()
-    for aoa in (0.0, 2.0, 6.0):
-        assert server.run_aerodynamic_simulation(
-            mesh_id=mesh_id, velocity_val=0.3, aoa_deg=aoa
-        )["ok"], aoa
-    assert not server.run_aerodynamic_simulation(
-        mesh_id=mesh_id, velocity_val=0.3, aoa_deg=-4.0
-    )["ok"]
-    assert not server.run_aerodynamic_simulation(
-        mesh_id=mesh_id, velocity_val=0.3, aoa_deg=4.0, sideslip_deg=-2.0
+    other = store.create("mesh", {"step_file_path": "/models/rocket_no_legs.step"})
+    other.path("mesh.su2").write_text("NDIME= 3\nNELEM= 0\nNPOIN= 0\nNMARK= 0\n")
+    store.update_metadata(
+        other.record_id,
+        {
+            "mesh_path": str(other.path("mesh.su2")),
+            "reference_area_m2": 0.005,
+            "reference_length_m": 0.08,
+            "geometry_key": ["/models/rocket_no_legs.step", [1.0, 0.0, 0.0], None, "rocket"],
+        },
+    )
+    assert server.run_aerodynamic_simulation(
+        mesh_id=other.record_id, velocity_val=0.3, aoa_deg=4.0
     )["ok"]
 
 

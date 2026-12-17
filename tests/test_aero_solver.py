@@ -1478,3 +1478,92 @@ def test_reaching_the_iteration_limit_is_taken_as_the_result(mesh_file, tmp_path
     )
     assert result.converged
     assert any("iteration limit of 120" in note for note in result.notes)
+
+
+# ---------------------------------------------------------------------------
+# Meshes and MPI crashes that used to lose a whole study
+# ---------------------------------------------------------------------------
+
+
+def _mesh_with_an_orphan_node(path: Path) -> Path:
+    from backend.su2_mesh import SU2Mesh, VTK_TETRA, VTK_TRIANGLE
+
+    points = np.array(
+        [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [5, 5, 5]], dtype=float
+    )
+    mesh = SU2Mesh(points=points)
+    mesh.add_volume(VTK_TETRA, np.array([[0, 1, 2, 3]]))
+    mesh.add_marker("WALL_ROCKET", VTK_TRIANGLE, np.array([[0, 1, 2]]))
+    mesh.add_marker("FARFIELD", VTK_TRIANGLE, np.array([[1, 2, 3]]))
+    return mesh.write(path)
+
+
+def test_a_mesh_su2_would_stop_on_is_repaired_before_solving(tmp_path):
+    """An older mesh with a node no cell uses ("Mismatch between NPOIN ...")."""
+    from backend.su2_mesh import read_su2_header
+
+    mesh = _mesh_with_an_orphan_node(tmp_path / "mesh.su2")
+    runner = FakeRunner(
+        lines=screen_rows(60), artifacts={"forces_breakdown.dat": FORCES_BREAKDOWN}
+    )
+    result = run_aero_case(
+        make_request(),
+        mesh_path=mesh,
+        working_directory=tmp_path / "run",
+        runner=runner,
+        reference_area_m2=0.005,
+        reference_length_m=0.08,
+    )
+    assert read_su2_header(mesh)["node_count"] == 4
+    assert any("mesh repaired before solving" in note for note in result.notes)
+
+
+class _CrashesOnSeveralRanks(FakeRunner):
+    """MS-MPI's 0xc0000005 while SU2 distributes the partitions."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.ranks_seen: list[int] = []
+
+    def run(self, *args, ranks=None, **kwargs):
+        self.ranks_seen.append(ranks)
+        if ranks and ranks > 1:
+            raise SolverFailedError(
+                4294967293,
+                ["Calling ParMETIS...", "job aborted:", "exit code 0xc0000005"],
+            )
+        return super().run(*args, ranks=ranks, **kwargs)
+
+
+def test_an_mpi_crash_before_the_first_iteration_is_run_again_on_one_process(
+    mesh_file, tmp_path
+):
+    runner = _CrashesOnSeveralRanks(
+        lines=screen_rows(60), artifacts={"forces_breakdown.dat": FORCES_BREAKDOWN}
+    )
+    result = run_aero_case(
+        make_request(solver=SolverParams(mpi_ranks=10, force_stabilization_window=10)),
+        mesh_path=mesh_file,
+        working_directory=tmp_path / "run",
+        runner=runner,
+        reference_area_m2=0.005,
+        reference_length_m=0.08,
+    )
+    assert runner.ranks_seen == [10, 1]
+    assert any("run again on one process" in note for note in result.notes)
+
+
+def test_an_error_su2_explains_is_not_retried(mesh_file, tmp_path):
+    class Explains(FakeRunner):
+        def run(self, *args, **kwargs):
+            raise SolverFailedError(1, ['Error in "void CConfig::SetMarkers"', "Error Exit"])
+
+    with pytest.raises(SolverFailedError):
+        run_aero_case(
+            make_request(solver=SolverParams(mpi_ranks=10, force_stabilization_window=10)),
+            mesh_path=mesh_file,
+            working_directory=tmp_path / "run",
+            runner=Explains(lines=[]),
+            reference_area_m2=0.005,
+            reference_length_m=0.08,
+        )

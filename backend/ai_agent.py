@@ -265,16 +265,14 @@ Working rules:
   min_quality, then retry with convective_scheme 'ROE', cfl_number 0.5,
   cfl_growth 1.05 and a low cfl_max such as 10. A low cfl_number alone is
   not a low CFL, because the adaptive ramp decides where it goes.
-- Before meshing or solving a setup the operator has not seen -- a new file,
-  a changed nose direction, body kind or tilt axis, or an angle of attack or
-  sideslip of a new SIGN -- call preview_orientation with those settings,
-  say in a sentence what the picture shows, ask the operator whether the
-  air direction and tilt axis are what they want, and end your turn. One
-  approved preview covers every angle of the same sign and zero: after
-  alpha = 4 is approved, run 0, 2 and 6 without asking again (only -4 would
-  need a new look). For a sweep or a list of angles, preview the largest
-  one once. The meshing and solving tools refuse until the operator has
-  answered. If they correct something, change it and preview again.
+- Show the operator ONE orientation preview per conversation, before the
+  first mesh: call preview_orientation (largest angle you will run), say in
+  a sentence what the picture shows, ask whether the air direction and tilt
+  axis are right, and end your turn. Once they approve, that approval covers
+  the whole study: every angle of attack and sideslip (either sign), other
+  files oriented the same way (e.g. a comparison model without legs) and
+  fin deflections. Never preview again unless the operator corrects the
+  nose direction, pitch axis or body kind. The tools enforce exactly this.
 - When the operator gives you a multi-step plan, carry it through without
   stopping between steps for confirmation; stop only on ok: false, on
   missing information you cannot work out (a file that does not exist, the
@@ -357,8 +355,8 @@ Working rules:
   run_fin_deflection_sweep) need each fin as its own solid in the STEP
   file. Positive angle = right-handed about the hinge axis pointing out of
   the body: the +Y fin then pushes towards +X, the +X fin towards -Y, all
-  four positive roll the rocket clockwise seen from the nose. Preview with
-  the same fin_deflections before meshing. At zero alpha a deflected
+  four positive roll the rocket clockwise seen from the nose. An approved
+  preview of the undeflected rocket covers the deflected ones. At zero alpha a deflected
   rocket does have a centre of pressure (the control force's); a pure roll
   command has none, only a roll moment.
 - For blunt bodies (a cut-off nose) whose forces keep oscillating, set
