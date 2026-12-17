@@ -908,6 +908,50 @@ def _iteration_limit() -> int:
         return AppSettings().solver_max_iterations
 
 
+def _nose_at_origin(mesh_record: Any) -> bool:
+    """Whether the mesh's origin is the nose tip.
+
+    True for meshes where the mesher placed the nose there itself, and also
+    when the operator gave ``reference_origin`` and it is the nose tip: the
+    Daidalos study passed the tip ([0, -255.7, 0]) and was told its centre of
+    pressure was "relative to the CAD origin", which it was not. Measured
+    once from the wall nodes (the foremost one must sit at x = 0 within
+    1 mm) and remembered on the record.
+    """
+    metadata = mesh_record.metadata
+    if metadata.get("nose_at_origin"):
+        return True
+    if "nose_offset_m" in metadata:
+        return abs(float(metadata["nose_offset_m"])) <= 1.0e-3
+    path = metadata.get("mesh_path")
+    if not path or not Path(path).is_file():
+        return False
+    try:
+        import numpy as np
+
+        from backend.su2_mesh import read_su2_mesh
+
+        mesh = read_su2_mesh(path)
+        wall_nodes = np.unique(
+            np.concatenate(
+                [
+                    block.connectivity.ravel()
+                    for name, blocks in mesh.markers.items()
+                    if name.upper().startswith("WALL")
+                    for block in blocks
+                ]
+            )
+        )
+        offset = float(mesh.points[wall_nodes, 0].min())
+    except Exception:  # noqa: BLE001 - unreadable: keep the cautious answer
+        return False
+    try:
+        _store().update_metadata(mesh_record.record_id, {"nose_offset_m": offset})
+    except Exception:  # noqa: BLE001 - caching is a convenience
+        pass
+    return abs(offset) <= 1.0e-3
+
+
 def _cop_from_nose(cop_rocket: Any, mesh_record: Any) -> dict[str, Any]:
     """The centre of pressure as a distance behind the nose tip.
 
@@ -915,7 +959,7 @@ def _cop_from_nose(cop_rocket: Any, mesh_record: Any) -> dict[str, Any]:
     origin is wherever the CAD had it, and a number that looks like a
     distance from the nose would not be one.
     """
-    if not mesh_record.metadata.get("nose_at_origin"):
+    if not _nose_at_origin(mesh_record):
         return {
             "center_of_pressure_note": (
                 "this mesh predates nose-at-origin meshing: the centre of "
