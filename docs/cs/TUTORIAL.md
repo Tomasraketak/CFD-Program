@@ -384,6 +384,7 @@ K dispozici jsou čtyři druhy obrázků:
 |---|---|---|
 | `surface_pressure` | Tlak nebo C_p na tělese | Kde působí zatížení |
 | `mach_slice` | Machovo číslo v rovině řezu | Expanzní vějíře, úplav, rychlost proudu |
+| `velocity_slice` | Rychlost vzduchu v m/s v rovině řezu | Pomalé proudění, úplav, kde se vzduch zrychluje |
 | `schlieren` | Gradient hustoty v rovině řezu | Rázové vlny — nejzřetelnější pohled na ně |
 | `streamlines` | Proudnice | Odtržení a nasávání do senzoru |
 | `thermal` | Teplotní pole | Případ senzoru |

@@ -98,6 +98,7 @@ _FIELD_CANDIDATES: dict[str, tuple[str, ...]] = {
     "temperature": ("Temperature", "TEMPERATURE", "T", "Temperature_K"),
     "density": ("Density", "DENSITY", "rho"),
     "velocity": ("Velocity", "VELOCITY", "U", "Momentum"),
+    "speed": ("Velocity_Magnitude", "Speed", "VELOCITY_MAGNITUDE"),
     "heat_flux": ("Heat_Flux", "HEAT_FLUX", "q"),
     "skin_friction": ("Skin_Friction_Coefficient", "C_f", "Cf"),
 }
@@ -110,6 +111,7 @@ _FIELD_UNITS: dict[str, str] = {
     "temperature": "K",
     "density": "kg/m^3",
     "velocity": "m/s",
+    "speed": "m/s",
     "heat_flux": "W/m^2",
     "skin_friction": "-",
 }
@@ -199,6 +201,47 @@ def resolve_field(dataset: pv.DataSet, quantity: str) -> str:
         f"{', '.join(candidates)}; the dataset contains: "
         f"{', '.join(present) if present else '(no arrays)'}"
     )
+
+
+# Ratio of specific heats times the gas constant of air, for the speed of sound.
+_GAMMA_R_AIR = 1.4 * 287.05
+
+
+def add_derived_fields(
+    dataset: pv.DataSet, freestream_temperature: float = 288.15
+) -> pv.DataSet:
+    """Add ``Velocity_Magnitude`` and, where the solver wrote none, ``Mach``.
+
+    The incompressible solver (INC_RANS, used below Mach 0.3) writes
+    ``Velocity`` and ``Temperature`` but no Mach number, so a Mach slice of
+    such a run had nothing to draw. Mach is |V| / a, with the speed of sound
+    taken from the local temperature when there is one and from the
+    freestream temperature otherwise. Point and cell arrays are both handled;
+    the dataset is changed in place and returned.
+    """
+    for data in (dataset.point_data, dataset.cell_data):
+        names = {name.lower(): name for name in data.keys()}
+        velocity_name = next(
+            (names[c.lower()] for c in ("Velocity", "VELOCITY", "U") if c.lower() in names),
+            None,
+        )
+        if velocity_name is None:
+            continue
+        velocity = np.asarray(data[velocity_name], dtype=float)
+        if velocity.ndim != 2:
+            continue
+        speed = np.linalg.norm(velocity, axis=1)
+        if "velocity_magnitude" not in names:
+            data["Velocity_Magnitude"] = speed
+        if not any(c.lower() in names for c in _FIELD_CANDIDATES["mach"]):
+            temperature_name = names.get("temperature")
+            if temperature_name is not None:
+                temperature = np.asarray(data[temperature_name], dtype=float)
+                temperature = np.where(temperature > 1.0, temperature, freestream_temperature)
+            else:
+                temperature = np.full(speed.shape, float(freestream_temperature))
+            data["Mach"] = speed / np.sqrt(_GAMMA_R_AIR * temperature)
+    return dataset
 
 
 def field_units(quantity: str) -> str:
@@ -488,8 +531,12 @@ def render_mach_slice(
     contour_levels: int = MACH_CONTOUR_LEVELS,
     show_body: bool = True,
     crop_margin: float | None = SLICE_BODY_MARGIN,
+    quantity: str = "mach",
 ) -> Path:
     """Mach-number field on a cutting plane through the shock system.
+
+    ``quantity="speed"`` draws the air speed in m/s instead (the
+    ``velocity_slice`` mode), which reads better than Mach at low speed.
 
     A slice along the symmetry plane shows the bow shock, oblique shocks off
     the fins and the Prandtl-Meyer expansion around the shoulder. Optional
@@ -499,7 +546,13 @@ def render_mach_slice(
     on every side; ``None`` shows the whole domain.
     """
     settings = settings or RenderSettings()
-    name = resolve_field(dataset, "mach")
+    try:
+        name = resolve_field(dataset, quantity)
+    except VisualizationError:
+        # An incompressible run writes no Mach: derive it on a shallow copy,
+        # leaving the caller's dataset as it was.
+        dataset = add_derived_fields(dataset.copy(deep=False))
+        name = resolve_field(dataset, quantity)
 
     origin = (
         np.array(slice_origin, dtype=float)
@@ -529,7 +582,7 @@ def render_mach_slice(
         cmap=settings.validated_colormap(),
         clim=clim,
         scalar_bar_args=_scalar_bar_arguments(
-            scalar_bar_title("mach", settings.scalar_bar_title)
+            scalar_bar_title(quantity, settings.scalar_bar_title)
         ),
     )
 
@@ -1086,6 +1139,7 @@ def export_scene(
 VISUALIZATION_TYPES = (
     "surface_pressure",
     "mach_slice",
+    "velocity_slice",
     "schlieren",
     "streamlines",
     "thermal",
@@ -1135,6 +1189,25 @@ def flow_condition(directory: Path | str) -> dict[str, float] | None:
     return None
 
 
+def _freestream_temperature(directory: Path | str) -> float | None:
+    """FREESTREAM_TEMPERATURE from the run's solver config, if present."""
+    directory = Path(directory)
+    if directory.is_file():
+        directory = directory.parent
+    for name in _CONFIG_NAMES:
+        path = directory / name
+        if not path.is_file():
+            continue
+        try:
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                key, _, value = line.partition("=")
+                if key.strip() == "FREESTREAM_TEMPERATURE":
+                    return float(value.split("%")[0].strip())
+        except (OSError, ValueError):
+            return None
+    return None
+
+
 def flow_caption(directory: Path | str) -> str:
     """'Mach 0.50 (170 m/s)  |  AoA 7°  |  sideslip 0°', or '' if unknown."""
     condition = flow_condition(directory)
@@ -1164,8 +1237,8 @@ def render_visualization(
     solution:
         A loaded dataset, or a path to a solution file or run directory.
     visualization_type:
-        One of ``surface_pressure``, ``mach_slice``, ``streamlines``,
-        ``thermal``.
+        One of ``surface_pressure``, ``mach_slice``, ``velocity_slice``,
+        ``schlieren``, ``streamlines``, ``thermal``.
     output_path:
         Destination PNG.
     camera_view:
@@ -1205,6 +1278,9 @@ def render_visualization(
             title = f"{title}\n{condition}" if title else condition
 
     dataset = _coerce_dataset(solution)
+    if isinstance(solution, (str, Path)):
+        # Freshly read, so the derived fields can go straight onto it.
+        add_derived_fields(dataset, _freestream_temperature(solution) or 288.15)
     if frame == "rocket":
         dataset = to_rocket_frame(dataset)
     settings = RenderSettings(
@@ -1221,6 +1297,15 @@ def render_visualization(
     if visualization_type == "mach_slice":
         return render_mach_slice(
             dataset, output_path, settings, slice_normal=slice_normal, **kwargs
+        )
+    if visualization_type == "velocity_slice":
+        return render_mach_slice(
+            dataset,
+            output_path,
+            settings,
+            slice_normal=slice_normal,
+            quantity="speed",
+            **kwargs,
         )
     if visualization_type == "schlieren":
         return render_schlieren(

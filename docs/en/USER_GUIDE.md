@@ -862,7 +862,8 @@ Discrete Phase Model, is in the **[SPS30 Study Guide](SPS30_STUDY_GUIDE.md)**.
 | Mode | Shows |
 |---|---|
 | `surface_pressure` | C_p or absolute pressure on the body |
-| `mach_slice` | Mach number on a cutting plane, with iso-Mach lines |
+| `mach_slice` | Mach number on a cutting plane, with iso-Mach lines (computed from the velocity for incompressible runs) |
+| `velocity_slice` | Air speed in m/s on a cutting plane; the clearer picture below Mach 0.3 |
 | `schlieren` | Density gradient on a cutting plane, like a wind-tunnel schlieren photograph |
 
 **Why schlieren for shocks.** A slender ogive nose at Mach 1.3 makes a weak
@@ -908,6 +909,7 @@ them newest first with thumbnails and shows the selected one large.
 |---|---|
 | **Export …** | Save a copy anywhere, as PNG (unchanged) or JPEG |
 | **Export all from this run …** | Copy every image of that run into a folder |
+| **For Claude …** | Write one Markdown file with everything about the run (results, forces per surface, convergence, load along the body, warnings) and put it on the clipboard, to paste into a Claude chat |
 | **Copy** | Put the image on the clipboard, to paste into a report |
 | **Open** | Open it in the system image viewer (also: double-click) |
 | **Show folder** | Open the folder the image is stored in |
