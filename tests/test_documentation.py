@@ -91,8 +91,8 @@ def test_documented_tool_count_matches_reality():
     import mcp_server
 
     count = len(asyncio.run(mcp_server.server.list_tools()))
-    assert count == 17, (
-        f"the documentation says seventeen tools but the server exposes "
+    assert count == 18, (
+        f"the documentation says eighteen tools but the server exposes "
         f"{count}; update docs/en/MCP_AI_GUIDE.md and docs/cs/MCP_AI_GUIDE.md"
     )
 
