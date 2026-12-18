@@ -281,7 +281,7 @@ Render an image from a completed simulation.
 | Parameter | Type | Default | Notes |
 |---|---|---|---|
 | `sim_id` | string | — | **Required**. A sweep point as the sweep lists it (`<sweep_id>-003`) works too: every point keeps its solution |
-| `visualization_type` | string | `"surface_pressure"` | `surface_pressure`, `mach_slice`, `schlieren`, `streamlines`, `thermal` |
+| `visualization_type` | string | `"surface_pressure"` | `surface_pressure`, `mach_slice`, `velocity_slice`, `schlieren`, `streamlines`, `thermal` |
 | `camera_view` | string | `"isometric"` | `isometric`, `front`, `back`, `side`, `top`, `bottom`, `nose_quarter`, `tail_quarter` |
 | `slice_normal` | list[3] | `[0,1,0]` | Cutting-plane normal |
 | `colormap` | string | `"turbo"` | `turbo`, `coolwarm`, `viridis`, `jet`, `plasma`, `inferno` |
@@ -571,11 +571,21 @@ Copy stored results to a folder of the operator's choice: one subfolder per
 record with its CSV, JSON, forces breakdowns, configs and images, plus
 `summary.csv` with one row per aerodynamic run.
 
+It also writes **one Markdown file**, `for_claude_<time>.md` (reply key
+`claude_file`), that condenses every exported record into a single document
+to drop into a chat with Claude: `result.json`, the per-surface totals of the
+forces breakdown, key solver settings, a convergence summary, sweep tables,
+the pressure load integrated in stations along the body (with the load on
+parts that stand out of the body, such as legs), and a warning where the
+surface pressure exceeds the stagnation pressure. The same file is written
+by the **For Claude …** button in the Graphics tab.
+
 | Parameter | Type | Default |
 |---|---|---|
 | `destination` | string | required (absolute folder, created if missing) |
 | `record_ids` | list | null (the last 20 aero and sweep records) |
 | `include_meshes` | bool | false (also copy `mesh.su2` and flow fields) |
+| `claude_file` | bool | true (write the one-file digest) |
 
 ## 4. Worked workflows
 

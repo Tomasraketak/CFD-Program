@@ -687,3 +687,36 @@ def test_a_slice_is_seen_face_on_from_any_named_view():
         assert abs(abs(view[1]) - 1.0) < 1e-9
     finally:
         plotter.close()
+
+
+def _incompressible(flow_solution: pv.DataSet) -> pv.DataSet:
+    """The fixture as INC_RANS writes it: velocity and temperature, no Mach."""
+    grid = flow_solution.copy()
+    del grid.point_data["Mach"]
+    grid.point_data["Velocity"] = np.asarray(grid.point_data["Velocity"]) * 0.2
+    grid.point_data["Temperature"] = np.full(grid.n_points, 288.15)
+    return grid
+
+
+def test_mach_is_derived_from_velocity_for_incompressible_runs(flow_solution):
+    from backend.visualizer import add_derived_fields
+
+    grid = add_derived_fields(_incompressible(flow_solution))
+    speed = np.linalg.norm(grid.point_data["Velocity"], axis=1)
+    assert np.allclose(grid.point_data["Velocity_Magnitude"], speed)
+    assert np.allclose(grid.point_data["Mach"], speed / np.sqrt(1.4 * 287.05 * 288.15))
+
+
+def test_a_written_mach_field_is_left_alone(flow_solution):
+    from backend.visualizer import add_derived_fields
+
+    grid = add_derived_fields(flow_solution.copy())
+    assert np.allclose(grid.point_data["Mach"], flow_solution.point_data["Mach"])
+
+
+def test_mach_and_velocity_slices_render_without_a_mach_field(flow_solution, tmp_path):
+    grid = _incompressible(flow_solution)
+    for kind in ("mach_slice", "velocity_slice"):
+        path = render_visualization(grid, kind, tmp_path / f"{kind}.png", resolution="hd")
+        assert path.is_file() and path.stat().st_size > 0
+    assert "Mach" not in grid.point_data  # the caller's dataset is untouched

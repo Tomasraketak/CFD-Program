@@ -278,7 +278,7 @@ Vykreslí obrázek z dokončené simulace.
 | Parametr | Typ | Výchozí | Poznámka |
 |---|---|---|---|
 | `sim_id` | string | — | **Povinné**. Funguje i bod sweepu, jak ho sweep vypíše (`<sweep_id>-003`): každý bod si řešení ponechává |
-| `visualization_type` | string | `"surface_pressure"` | `surface_pressure`, `mach_slice`, `schlieren`, `streamlines`, `thermal` |
+| `visualization_type` | string | `"surface_pressure"` | `surface_pressure`, `mach_slice`, `velocity_slice`, `schlieren`, `streamlines`, `thermal` |
 | `camera_view` | string | `"isometric"` | `isometric`, `front`, `back`, `side`, `top`, `bottom`, `nose_quarter`, `tail_quarter` |
 | `slice_normal` | list[3] | `[0,1,0]` | Normála roviny řezu |
 | `colormap` | string | `"turbo"` | `turbo`, `coolwarm`, `viridis`, `jet`, `plasma`, `inferno` |
@@ -568,11 +568,20 @@ Zkopíruje uložené výsledky do složky podle volby operátora: pro každý z�
 podsložku s CSV, JSON, rozpadem sil, konfigurací a obrázky, a navíc
 `summary.csv` s řádkem pro každý aerodynamický výpočet.
 
+Navíc zapíše **jeden soubor Markdown**, `for_claude_<čas>.md` (klíč odpovědi
+`claude_file`), který shrne všechny exportované záznamy do jednoho dokumentu
+pro vložení do chatu s Claude: `result.json`, součty rozpadu sil po plochách,
+hlavní nastavení řešiče, souhrn konvergence, tabulky studií, tlakové
+zatížení integrované po úsecích podél těla (včetně zatížení částí, které
+vyčnívají z trupu, např. nohou) a varování, kde tlak na povrchu překračuje
+stagnační tlak. Stejný soubor zapíše tlačítko **For Claude …** v záložce Graphics.
+
 | Parametr | Typ | Výchozí |
 |---|---|---|
 | `destination` | string | povinné (absolutní složka, vytvoří se) |
 | `record_ids` | list | null (posledních 20 výpočtů a studií) |
 | `include_meshes` | bool | false (kopírovat i `mesh.su2` a pole proudění) |
+| `claude_file` | bool | true (zapsat souhrn do jednoho souboru) |
 
 ## 4. Hotové postupy
 
