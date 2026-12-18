@@ -1015,3 +1015,25 @@ def test_explicit_moment_origin_wins_over_the_pivot():
     assert server_module._pivot_origin([1.0, 2.0, 3.0], 0.5) == [1.0, 2.0, 3.0]
     assert server_module._pivot_origin(None, None) is None
     assert server_module._pivot_origin(None, 0.5) == [0.0, 0.0, 0.5]
+
+
+def test_a_given_reference_origin_at_the_nose_counts_as_nose_at_origin(store):
+    """The Daidalos study passed the tip as reference_origin and was warned
+    that its centre of pressure was 'relative to the CAD origin'."""
+    import mcp_server as server
+    from backend.su2_mesh import SU2Mesh, VTK_TETRA, VTK_TRIANGLE
+    import numpy as np
+
+    record = store.create("mesh", {"step_file_path": "/models/rocket.step"})
+    mesh = SU2Mesh(points=np.array([[0, 0, 0], [1, 0, 0], [0.5, 1, 0], [0.5, 0, 1]], dtype=float))
+    mesh.add_volume(VTK_TETRA, np.array([[0, 1, 2, 3]]))
+    mesh.add_marker("WALL_ROCKET", VTK_TRIANGLE, np.array([[0, 1, 2]]))
+    mesh.add_marker("FARFIELD", VTK_TRIANGLE, np.array([[1, 2, 3]]))
+    mesh.write(record.path("mesh.su2"))
+    store.update_metadata(
+        record.record_id,
+        {"mesh_path": str(record.path("mesh.su2")), "nose_at_origin": False, "reference_length_m": 1.0},
+    )
+    reply = server._cop_from_nose([0.0, 0.0, -0.6], store.get(record.record_id))
+    assert reply["center_of_pressure_behind_nose_m"] == 0.6
+    assert "center_of_pressure_note" not in reply
