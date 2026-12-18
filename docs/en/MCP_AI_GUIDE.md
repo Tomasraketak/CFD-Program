@@ -20,7 +20,7 @@ reference.
 ## 1. What this is
 
 The Model Context Protocol (MCP) is a standard way for AI assistants to call
-external tools. AeroThermalStudio ships an MCP server exposing **seventeen
+external tools. AeroThermalStudio ships an MCP server exposing **eighteen
 tools** covering everything the desktop program can do: CAD import, meshing,
 aerodynamic and thermal simulation, rendering, parametric sweeps, and project
 and settings management.
@@ -118,7 +118,7 @@ it while the assistant is working.
 
 ## 3. Tool reference
 
-All seventeen tools return a JSON object with an `ok` field. On failure,
+All eighteen tools return a JSON object with an `ok` field. On failure,
 `ok: false` and `error` carries a message intended to be acted on.
 
 ### 3.1 `set_geometry_and_mesh`
@@ -325,7 +325,7 @@ List stored meshes, simulations and sweeps, newest first.
 
 | Parameter | Type | Default |
 |---|---|---|
-| `kind` | string | null (`mesh`, `aero`, `thermal`, `sweep`) |
+| `kind` | string | null (`mesh`, `aero`, `thermal`, `sweep`; `simulation` = aero + sweep) |
 | `limit` | int | 25 |
 
 Use this to recover a `mesh_id` from an earlier session.
@@ -564,6 +564,18 @@ Returns `points` (one row per α, δ: `cn`, `cy`, `cm_pitch`, `cn_yaw`,
 Slow: one mesh per deflection plus one solve per point.
 
 ---
+
+### 3.18 `export_results`
+
+Copy stored results to a folder of the operator's choice: one subfolder per
+record with its CSV, JSON, forces breakdowns, configs and images, plus
+`summary.csv` with one row per aerodynamic run.
+
+| Parameter | Type | Default |
+|---|---|---|
+| `destination` | string | required (absolute folder, created if missing) |
+| `record_ids` | list | null (the last 20 aero and sweep records) |
+| `include_meshes` | bool | false (also copy `mesh.su2` and flow fields) |
 
 ## 4. Worked workflows
 
@@ -806,7 +818,7 @@ results with that context rather than as measurements.
 
 ## 9. The built-in assistant
 
-The same seventeen tools also back an assistant **inside the program**, on the
+The same eighteen tools also back an assistant **inside the program**, on the
 **AI Assistant** tab. It is for an operator who wants to type a request and
 have it carried out without running an external MCP client at all.
 

@@ -20,7 +20,7 @@ Jak program ovládat z AI asistenta a kompletní přehled nástrojů.
 
 Model Context Protocol (MCP) je standardní způsob, jak AI asistenti volají
 externí nástroje. AeroThermalStudio obsahuje MCP server, který vystavuje
-**sedmnáct nástrojů** pokrývajících vše, co umí program: import CAD, síťování,
+**osmnáct nástrojů** pokrývajících vše, co umí program: import CAD, síťování,
 aerodynamickou i tepelnou simulaci, vykreslování, parametrické studie a správu
 projektů a nastavení.
 
@@ -116,7 +116,7 @@ asistent pracuje.
 
 ## 3. Přehled nástrojů
 
-Všech sedmnáct nástrojů vrací JSON objekt s polem `ok`. Při selhání je
+Všech osmnáct nástrojů vrací JSON objekt s polem `ok`. Při selhání je
 `ok: false` a `error` nese zprávu určenou k jednání.
 
 ### 3.1 `set_geometry_and_mesh`
@@ -322,7 +322,7 @@ Vypíše uložené sítě, simulace a studie, od nejnovějších.
 
 | Parametr | Typ | Výchozí |
 |---|---|---|
-| `kind` | string | null (`mesh`, `aero`, `thermal`, `sweep`) |
+| `kind` | string | null (`mesh`, `aero`, `thermal`, `sweep`; `simulation` = aero + sweep) |
 | `limit` | int | 25 |
 
 Slouží k dohledání `mesh_id` z dřívější relace.
@@ -562,6 +562,18 @@ Pomalé: jedna síť na natočení plus jeden výpočet na bod.
 
 ---
 
+### 3.18 `export_results`
+
+Zkopíruje uložené výsledky do složky podle volby operátora: pro každý záznam
+podsložku s CSV, JSON, rozpadem sil, konfigurací a obrázky, a navíc
+`summary.csv` s řádkem pro každý aerodynamický výpočet.
+
+| Parametr | Typ | Výchozí |
+|---|---|---|
+| `destination` | string | povinné (absolutní složka, vytvoří se) |
+| `record_ids` | list | null (posledních 20 výpočtů a studií) |
+| `include_meshes` | bool | false (kopírovat i `mesh.su2` a pole proudění) |
+
 ## 4. Hotové postupy
 
 ### 4.1 Jedna simulace
@@ -800,7 +812,7 @@ kontextem, ne jako měření.
 
 ## 9. Vestavěný asistent
 
-Těchto sedmnáct nástrojů pohání i asistenta **přímo v programu**, v záložce
+Těchto osmnáct nástrojů pohání i asistenta **přímo v programu**, v záložce
 **AI Assistant**. Je pro obsluhu, která chce napsat požadavek a nechat ho
 provést, aniž by vůbec spouštěla externího MCP klienta.
 

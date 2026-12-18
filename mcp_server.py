@@ -2354,16 +2354,36 @@ def render_run_image(
         # to conclude that sweeps kept no solutions, and re-ran every point
         # as a separate simulation just to draw it.
         match = re.fullmatch(rf"({RUN_ID_PATTERN})-(\d{{3}})", sim_id)
-        if not match:
+        control = re.fullmatch(rf"({RUN_ID_PATTERN})-d(\d{{2}})-a(\d{{2}})", sim_id)
+        if control:
+            # A fin-deflection sweep point ("<sweep>-d04-a01", the sim_id its
+            # table reports) lives in delta_04/alpha_01. The assistant was
+            # told "no record" for every one of them and drew nothing.
+            try:
+                record = store.get(control.group(1))
+            except RecordNotFoundError:
+                return _error(str(error), sim_id=sim_id)
+            solution_directory = record.path(
+                f"delta_{control.group(2)}", f"alpha_{control.group(3)}"
+            )
+            if not solution_directory.is_dir():
+                return _error(
+                    f"sweep {control.group(1)} has no point d{control.group(2)}-a{control.group(3)}",
+                    sim_id=sim_id,
+                )
+            match = None
+            point_label = f"d{control.group(2)}_a{control.group(3)}"
+        elif not match:
             return _error(str(error), sim_id=sim_id)
-        try:
-            record = store.get(match.group(1))
-        except RecordNotFoundError:
-            return _error(str(error), sim_id=sim_id)
-        solution_directory = record.path(f"point_{match.group(2)}")
-        if not solution_directory.is_dir():
-            return _error(f"sweep {match.group(1)} has no point {match.group(2)}", sim_id=sim_id)
-        point_label = f"point_{match.group(2)}"
+        if match:
+            try:
+                record = store.get(match.group(1))
+            except RecordNotFoundError:
+                return _error(str(error), sim_id=sim_id)
+            solution_directory = record.path(f"point_{match.group(2)}")
+            if not solution_directory.is_dir():
+                return _error(f"sweep {match.group(1)} has no point {match.group(2)}", sim_id=sim_id)
+            point_label = f"point_{match.group(2)}"
 
     frame = frame or ("rocket" if record.kind in ("aero", "sweep") else "solver")
     title = _render_title(record, visualization_type)
@@ -2722,8 +2742,27 @@ def list_runs(kind: str | None = None, limit: int = 25) -> dict[str, Any]:
         Maximum records to return.
     """
     store = _store()
+    # The assistant asked for kind='simulation', got an empty list and told
+    # the operator that the night's sweeps did not exist.
+    aliases = {
+        "simulation": ("aero", "sweep"),
+        "simulations": ("aero", "sweep"),
+        "sim": ("aero", "sweep"),
+        "aerodynamic": ("aero",),
+        "meshes": ("mesh",),
+        "sweeps": ("sweep",),
+    }
+    kinds = aliases.get(str(kind).lower(), (kind,)) if kind else (None,)
+    known = {"mesh", "aero", "thermal", "sweep", "shield", "sps30"}
+    unknown = [k for k in kinds if k is not None and k not in known]
+    if unknown:
+        return _error(f"unknown kind {kind!r}; use one of {sorted(known)} or leave it out")
     try:
-        records = store.list_records(kind)  # type: ignore[arg-type]
+        records = sorted(
+            (r for k in kinds for r in store.list_records(k)),  # type: ignore[arg-type]
+            key=lambda r: r.created_at,
+            reverse=True,
+        )
     except Exception as error:
         return _error(str(error))
     return _ok(
@@ -2736,6 +2775,104 @@ def list_runs(kind: str | None = None, limit: int = 25) -> dict[str, Any]:
             }
             for record in records[: max(1, limit)]
         ]
+    )
+
+
+# Result files an export copies; meshes, restarts and flow fields are left
+# behind unless asked for, because they run to hundreds of megabytes.
+_EXPORT_LIGHT_SUFFIXES = (".csv", ".json", ".dat", ".txt", ".png", ".cfg", ".log")
+
+
+@server.tool(
+    name="export_results",
+    description=(
+        "Copy stored results (CSV, JSON, forces breakdowns, configs, images) "
+        "into a folder of the operator's choice, one subfolder per record, and "
+        "write summary.csv with one row per aerodynamic run. Use it when the "
+        "operator asks to save or export results somewhere, e.g. next to the "
+        "STEP files. destination: absolute folder path (created if missing). "
+        "record_ids: ids from list_runs or earlier tool replies; empty = the "
+        "last 20 aero and sweep records. include_meshes also copies mesh.su2 "
+        "and flow-field files (large)."
+    ),
+)
+def export_results(
+    destination: str,
+    record_ids: list[str] | None = None,
+    include_meshes: bool = False,
+) -> dict[str, Any]:
+    """Copy records' result files to ``destination``."""
+    import csv
+    import shutil
+
+    store = _store()
+    target = Path(destination).expanduser()
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        return _error(f"cannot create {target}: {error}")
+    try:
+        if record_ids:
+            records = [store.get(record_id) for record_id in record_ids]
+        else:
+            records = [
+                record
+                for record in store.list_records()
+                if record.kind in ("aero", "sweep")
+            ][:20]
+    except Exception as error:  # noqa: BLE001 - an unknown id
+        return _error(str(error))
+
+    copied: dict[str, list[str]] = {}
+    summary_rows: list[dict[str, Any]] = []
+    for record in records:
+        source = record.path()
+        if not source.is_dir():
+            continue
+        folder = target / record.record_id
+        folder.mkdir(parents=True, exist_ok=True)
+        names = []
+        for item in sorted(source.rglob("*")):
+            if not item.is_file():
+                continue
+            if not include_meshes and item.suffix.lower() not in _EXPORT_LIGHT_SUFFIXES:
+                continue
+            relative = item.relative_to(source)
+            (folder / relative).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(item, folder / relative)
+            names.append(str(relative))
+        copied[record.record_id] = names
+        if record.kind == "aero":
+            row: dict[str, Any] = {"record_id": record.record_id}
+            try:
+                result = json.loads((source / "result.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                result = {}
+            for key, value in {**record.metadata, **result}.items():
+                if isinstance(value, (int, float, str, bool)) or value is None:
+                    row.setdefault(key, value)
+                elif isinstance(value, list) and len(value) == 3 and all(
+                    isinstance(v, (int, float)) for v in value
+                ):
+                    for axis, component in zip("xyz", value):
+                        row.setdefault(f"{key}_{axis}", component)
+            summary_rows.append(row)
+
+    summary_path = None
+    if summary_rows:
+        columns: list[str] = []
+        for row in summary_rows:
+            columns.extend(key for key in row if key not in columns)
+        summary_path = target / "summary.csv"
+        with summary_path.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=columns)
+            writer.writeheader()
+            writer.writerows(summary_rows)
+    return _ok(
+        destination=str(target),
+        records=copied,
+        summary_csv=str(summary_path) if summary_path else None,
+        files_copied=sum(len(v) for v in copied.values()),
     )
 
 
@@ -3184,6 +3321,7 @@ TOOL_FUNCTIONS: dict[str, Any] = {
     "run_parametric_sweep": run_parametric_sweep_tool,
     "run_fin_deflection_sweep": run_fin_deflection_sweep,
     "list_runs": list_runs,
+    "export_results": export_results,
     "check_environment": check_environment,
     "get_active_geometry": get_active_geometry,
     "save_project": save_project,

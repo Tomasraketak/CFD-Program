@@ -31,6 +31,7 @@ SPECIFIED_TOOLS = {
 
 SUPPORTING_TOOLS = {
     "list_runs",
+    "export_results",
     "check_environment",
     "get_active_geometry",
     "save_project",
@@ -1037,3 +1038,56 @@ def test_a_given_reference_origin_at_the_nose_counts_as_nose_at_origin(store):
     reply = server._cop_from_nose([0.0, 0.0, -0.6], store.get(record.record_id))
     assert reply["center_of_pressure_behind_nose_m"] == 0.6
     assert "center_of_pressure_note" not in reply
+
+
+def test_results_are_exported_next_to_the_step_files(store, tmp_path):
+    import json as _json
+    import mcp_server as server
+
+    record = store.create("aero", {"mesh_id": "mesh-x"})
+    record.path("result.json").write_text(
+        _json.dumps({"cd": 2.4, "center_of_pressure_rocket": [0.0, 0.0, -0.578]})
+    )
+    record.path("history.csv").write_text("iter,cd\n1,2.4\n")
+    record.path("restart.dat.bin").write_bytes(b"big")
+    record.path("mesh.su2").write_text("NDIME= 3\n")
+
+    reply = server.export_results(str(tmp_path / "Downloads" / "results"), [record.record_id])
+    assert reply["ok"], reply
+    out = tmp_path / "Downloads" / "results"
+    assert (out / record.record_id / "history.csv").is_file()
+    assert not (out / record.record_id / "mesh.su2").exists()
+    summary = (out / "summary.csv").read_text()
+    assert "center_of_pressure_rocket_z" in summary and "-0.578" in summary
+
+
+def test_a_fin_sweep_point_can_be_drawn_by_the_id_its_table_reports(store, monkeypatch, tmp_path):
+    import backend.visualizer as visualizer
+    import mcp_server as server
+
+    record = store.create("sweep", {})
+    point = record.path("delta_04", "alpha_01")
+    point.mkdir(parents=True)
+    seen = {}
+
+    def fake_render(directory, *args, **kwargs):
+        seen["directory"] = Path(directory)
+        out = Path(kwargs.get("output_path") or tmp_path / "x.png")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"png")
+        return out
+
+    monkeypatch.setattr(visualizer, "render_visualization", fake_render)
+    reply = server.render_run_image(store, f"{record.record_id}-d04-a01")
+    assert reply.get("ok") is not False, reply
+    assert seen["directory"] == point
+
+
+def test_list_runs_understands_simulation(store):
+    import mcp_server as server
+
+    store.create("sweep", {})
+    store.create("aero", {})
+    reply = server.list_runs(kind="simulation")
+    assert reply["ok"] and len(reply["records"]) == 2
+    assert not server.list_runs(kind="nonsense")["ok"]
