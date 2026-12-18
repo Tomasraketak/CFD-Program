@@ -329,5 +329,9 @@ def test_for_claude_writes_one_file_of_the_selected_run(graphics_tab, store, tmp
     written = graphics_tab.export_for_claude(tmp_path)
     assert written == tmp_path / f"{record.record_id}_for_claude.md"
     assert '"cd": 2.62' in written.read_text(encoding="utf-8")
-    urls = QtWidgets.QApplication.clipboard().mimeData().urls()
+    clipboard = QtWidgets.QApplication.clipboard()
+    urls = clipboard.mimeData().urls()
+    # Clear it again: Qt's offscreen platform crashes on exit while the
+    # clipboard still holds mime data that was set from Python.
+    clipboard.clear()
     assert urls and Path(urls[0].toLocalFile()) == written
