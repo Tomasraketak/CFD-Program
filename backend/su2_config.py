@@ -86,11 +86,12 @@ CFL_ADAPT_SUPERSONIC = (0.5, 1.05, 0.1, 25.0)
 # nothing real is lost.
 INCOMPRESSIBLE_MACH_MAX = 0.3
 
-# Incompressible start: gentle, because the second-order pressure-based
-# scheme diverged at CFL 10 from a cold start on the same rocket and ran
-# cleanly at 2 on a slow ramp.
+# Incompressible start: gentle, because the pressure-based scheme diverged at
+# CFL 10 from a cold start on the same rocket and ran cleanly at 2 on a slow
+# ramp. The ceiling is 20: with 50 a rocket that had settled started to drift
+# again once the ramp went past it.
 CFL_INCOMPRESSIBLE = 2.0
-CFL_ADAPT_INCOMPRESSIBLE = (0.5, 1.05, 0.5, 50.0)
+CFL_ADAPT_INCOMPRESSIBLE = (0.5, 1.05, 0.5, 20.0)
 
 
 def solves_incompressible(mach: float, solver: SolverParams) -> bool:
@@ -184,7 +185,10 @@ def build_aero_config(
     mach = flow.mach()
     incompressible = solves_incompressible(mach, solver)
     scheme = select_convective_scheme(mach, solver.convective_scheme)
-    upwind = uses_upwind(scheme) or incompressible
+    # The incompressible solver's own central scheme by default; its upwind
+    # flux (FDS) only as the first-order stage of a rescue. See the numerics
+    # block below for why.
+    upwind = (not solver.muscl) if incompressible else uses_upwind(scheme)
 
     lines: list[str] = []
     add = lines.append
@@ -260,10 +264,13 @@ def build_aero_config(
     add(_banner("Boundary conditions"))
     walls = ", ".join(f"{name}, 0.0" for name in context.wall_markers)
     add(f"MARKER_HEATFLUX= ( {walls} )")
-    wall_functions = ", ".join(
-        f"{name}, {WALL_FUNCTION}" for name in context.wall_markers
-    )
-    add(f"MARKER_WALL_FUNCTIONS= ( {wall_functions} )")
+    # Not in an incompressible run: see backend/skin_friction.py, which
+    # supplies the friction there instead.
+    if not incompressible:
+        wall_functions = ", ".join(
+            f"{name}, {WALL_FUNCTION}" for name in context.wall_markers
+        )
+        add(f"MARKER_WALL_FUNCTIONS= ( {wall_functions} )")
     add(f"MARKER_FAR= ( {MARKER_FARFIELD} )")
     if context.has_symmetry:
         add(f"MARKER_SYM= ( {MARKER_SYMMETRY} )")
@@ -285,8 +292,19 @@ def build_aero_config(
     add("NUM_METHOD_GRAD= GREEN_GAUSS")
     if upwind:
         add("NUM_METHOD_GRAD_RECON= GREEN_GAUSS")
-    # FDS is the incompressible solver's upwind flux.
-    add(f"CONV_NUM_METHOD_FLOW= {'FDS' if incompressible else scheme.value}")
+    # Incompressible runs used to take second-order FDS here. On hybrid
+    # meshes its reconstruction needs the robust Green-Gauss gradients and a
+    # Venkatakrishnan limiter, and that pair invents pressure drag: a 6:1
+    # spheroid came out at C_d 0.146 instead of about 0.07, with the pressure
+    # too high over the whole nose. Accurate gradients (weighted least
+    # squares) got the spheroid right and diverged on every rocket. JST needs
+    # no reconstruction: it gives the spheroid 0.09 with close to the exact pressure
+    # distribution over the nose, and it holds on the rocket.
+    if incompressible:
+        flux = "FDS" if upwind else "JST"
+    else:
+        flux = scheme.value
+    add(f"CONV_NUM_METHOD_FLOW= {flux}")
     if upwind:
         add(f"MUSCL_FLOW= {_yes_no(solver.muscl)}")
         add(f"SLOPE_LIMITER_FLOW= {solver.limiter}")
@@ -301,8 +319,12 @@ def build_aero_config(
             fix = 0.10 if mach >= MACH_SUPERSONIC_MIN else 0.05
             add(f"ENTROPY_FIX_COEFF= {fix:g}")
     else:
-        # JST's 2nd and 4th order dissipation coefficients.
-        add("JST_SENSOR_COEFF= ( 0.5, 0.02 )")
+        # JST's 2nd and 4th order dissipation coefficients. The fourth-order
+        # one is what smears pressure over the few cells across a fin edge;
+        # the incompressible solver runs steadily on a quarter of the usual
+        # value, and a finned rocket lost a third of its pressure drag by it.
+        fourth = 0.005 if incompressible else 0.02
+        add(f"JST_SENSOR_COEFF= ( 0.5, {fourth:g} )")
     add("TIME_DISCRE_FLOW= EULER_IMPLICIT")
 
     add("CONV_NUM_METHOD_TURB= SCALAR_UPWIND")

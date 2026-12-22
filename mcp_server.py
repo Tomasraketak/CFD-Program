@@ -1060,7 +1060,7 @@ def _pivot_origin(
     description=(
         "Run a RANS aerodynamic simulation on a previously generated mesh. "
         "The solver is selected from the Mach number (incompressible below "
-        "0.3, JST central to 0.8, Roe upwind with MUSCL and the "
+        "0.3, with skin friction from a flat-plate law; JST central to 0.8, Roe upwind with MUSCL and the "
         "Venkatakrishnan limiter above), with the SST k-omega turbulence model. Returns dimensional "
         "force components, drag/lift/side coefficients, the centre of "
         "pressure, and the scalar servo torque about each fin hinge axis. "

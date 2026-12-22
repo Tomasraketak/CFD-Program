@@ -91,6 +91,11 @@ def gmsh_session(
             gmsh.model.add(model_name)
             yield
         finally:
+            # A size callback belongs to the library, not to the model.
+            try:
+                gmsh.model.mesh.removeSizeCallback()
+            except Exception:  # pragma: no cover - best-effort cleanup
+                pass
             # Remove the model first so a later session in the same process
             # never inherits entities from this one.
             try:

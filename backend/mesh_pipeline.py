@@ -1117,14 +1117,107 @@ def surface_centroid(points: np.ndarray, triangles: np.ndarray) -> tuple[np.ndar
 # ---------------------------------------------------------------------------
 
 
+# Cells across the thickness of a fin at its leading, trailing and tip edges.
+CELLS_ACROSS_FIN_EDGE = 6.0
+
+# Floors on that size, so a knife-edged fin cannot spend the whole cell budget
+# on its rim: a fraction of the nominal surface size, and the size at which the
+# fin would carry this many triangles if all of it were meshed that finely.
+MIN_RIM_SIZE = 0.08
+MAX_TRIANGLES_PER_FIN = 15_000
+
+# Bodies of more CAD faces than this keep the general sizes on their fins too.
+MAX_FACES_FOR_RIMS = 500
+
+# How fast the triangles grow away from the rim, metre per metre.
+RIM_GROWTH = 0.25
+
+
+def _fin_rim_curves(faces: list[int]) -> list[int]:
+    """Boundary curves of a fin's faces: its leading, trailing and tip edges."""
+    curves = gmsh.model.getBoundary(
+        [(2, tag) for tag in faces], combined=False, oriented=False
+    )
+    return sorted({abs(tag) for dimension, tag in curves if dimension == 1})
+
+
+def _refine_fin_rims(
+    fin_groups: list[list[int]], nominal: float, general_minimum: float
+) -> None:
+    """Size the edges of each fin by its thickness.
+
+    A fin's edges are only as thick as the fin. Sized like its flat sides, a
+    7 mm blunt leading edge gets two cells across; the solver then piles up
+    pressures of several times the dynamic pressure on it (the physical
+    maximum is one), and four such fins alone reported more drag than the
+    whole rocket has.
+
+    Done with a size callback rather than another field, because the global
+    minimum size, which has to come down for the rim, is also what holds back
+    the curvature sizing on 6 mm landing-leg tubes: a legged model of 1,700
+    faces must keep the sizes it had, or it stops meshing at all. Gmsh also
+    carries the size of a face's edges far into the face; that is switched
+    off on the fins, or they fill with rim-sized triangles.
+    """
+    from scipy.spatial import cKDTree
+
+    rims: dict[tuple[int, int], tuple[cKDTree, float, float]] = {}
+    for group in fin_groups:
+        shape = face_group_shape(group)
+        # Principal half-spread of a plate: its thickness is about twice it.
+        thickness = 2.0 * float(shape.extents[0])
+        rim_size = max(
+            thickness / CELLS_ACROSS_FIN_EDGE,
+            nominal * MIN_RIM_SIZE,
+            math.sqrt(4.0 / math.sqrt(3.0) * shape.area / MAX_TRIANGLES_PER_FIN),
+        )
+        curves = _fin_rim_curves(group)
+        if not curves or thickness <= 0.0 or rim_size >= general_minimum:
+            continue
+        samples = []
+        for tag in curves:
+            low, high = gmsh.model.getParametrizationBounds(1, tag)
+            samples.append(
+                np.reshape(gmsh.model.getValue(1, tag, np.linspace(low[0], high[0], 200)), (-1, 3))
+            )
+        entry = (cKDTree(np.concatenate(samples)), rim_size, 0.5 * thickness)
+        rims.update({(1, tag): entry for tag in curves})
+        rims.update({(2, tag): entry for tag in group})
+        # The faces on both sides of the rim follow the sizes given to them.
+        touching = {
+            int(tag) for curve in curves for tag in gmsh.model.getAdjacencies(1, curve)[0]
+        }
+        for tag in touching | set(group):
+            gmsh.model.mesh.setSizeFromBoundary(2, tag, 0)
+    if not rims:
+        return
+    gmsh.option.setNumber("Mesh.MeshSizeMin", min(size for _, size, _ in rims.values()))
+
+    def size(dim: int, tag: int, x: float, y: float, z: float, lc: float) -> float:
+        entry = rims.get((dim, tag))
+        if entry is None:
+            return max(lc, general_minimum)
+        tree, rim_size, margin = entry
+        if dim == 1:
+            return rim_size
+        distance = float(tree.query((x, y, z))[0])
+        return min(general_minimum, rim_size + RIM_GROWTH * max(0.0, distance - margin))
+
+    gmsh.model.mesh.setSizeCallback(size)
+
+
 def _apply_sizing_fields(
     wall_tags: list[int],
     fin_tags: list[int],
     metrics: GeometryMetrics,
     request: MeshRequest,
     size_scale: float,
+    fin_groups: list[list[int]] | None = None,
 ) -> float:
     """Install curvature and feature-distance sizing fields.
+
+    ``fin_groups`` is one face list per fin; with it, the rims of the fins
+    are resolved against each fin's own thickness.
 
     Returns the nominal surface element size the fields were built around.
     """
@@ -1157,6 +1250,8 @@ def _apply_sizing_fields(
             threshold, "DistMax", 0.5 * metrics.reference_diameter_m
         )
         fields.append(threshold)
+
+    _refine_fin_rims(fin_groups or [], nominal, nominal * mesh.leading_edge_refinement)
 
     # Hold a fine size on the body itself, coarsening outwards.
     if wall_tags:
@@ -2120,7 +2215,10 @@ def _build_surface_mesh(
             # Sizing fields live in the model's coordinates, so they are built
             # from the unscaled measurements.
             _apply_sizing_fields(
-                airframe_tags, fin_tags, cad_metrics, request, size_scale
+                airframe_tags, fin_tags, cad_metrics, request, size_scale,
+                # Not on a rocket with legs: its surface barely meshes as it
+                # is, and finer rims made it fail or run for ever.
+                fin_groups=[] if len(wall_tags) > MAX_FACES_FOR_RIMS else fin_groups,
             )
             return (
                 body_volumes, cad_metrics, metrics, wall_tags, airframe_tags,

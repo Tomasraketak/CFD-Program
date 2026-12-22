@@ -579,6 +579,33 @@ def parse_forces_breakdown_per_marker(path: Path | str) -> dict[str, dict[str, f
     return {name: values for name, values in markers.items() if values}
 
 
+_BREAKDOWN_FRICTION = re.compile(r"Friction\s*\([^)]*\)\s*:\s*(?P<value>\S+)")
+
+
+def parse_friction_breakdown(path: Path | str) -> dict[str, dict[str, float]]:
+    """The friction part of every coefficient in ``forces_breakdown.dat``.
+
+    Keyed by marker like :func:`parse_forces_breakdown_per_marker`, with the
+    whole-body totals under the empty string.
+    """
+    found: dict[str, dict[str, float]] = {}
+    current = found.setdefault("", {})
+    text = Path(path).read_text(encoding="utf-8", errors="replace")
+    for line in text.splitlines():
+        surface = _SURFACE_NAME.match(line)
+        if surface:
+            current = found.setdefault(surface.group("name").strip(), {})
+            continue
+        match, friction = _BREAKDOWN_ANY.match(line), _BREAKDOWN_FRICTION.search(line)
+        if not match or not friction:
+            continue
+        canonical = _BREAKDOWN_ALIASES.get(match.group("name"))
+        value = _to_float(friction.group("value"))
+        if canonical is not None and value is not None and canonical not in current:
+            current[canonical] = value
+    return found
+
+
 # Coefficients the averaging and the per-marker history read.
 AVERAGED_COEFFICIENTS = ("cd", "cl", "cs", "cfx", "cfy", "cfz", "cmx", "cmy", "cmz")
 

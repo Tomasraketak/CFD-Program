@@ -597,11 +597,25 @@ started by the assistant can also be ended with its **Stop** button.
 Chosen automatically from the Mach number:
 
 - **Below Mach 0.3** — SU2's **incompressible** solver (constant density,
-  FDS flux, second-order MUSCL). A compressible solver's numerical
+  JST central differencing). A compressible solver's numerical
   dissipation scales with the speed of sound, not the flow speed, so at low
   Mach it swamps the physics: on the Sapphire at Mach 0.1 compressible JST
   gave C_d 2.2 where the incompressible answer is about 1.3. Below Mach 0.3
-  density changes by under 5 %, so nothing real is lost.
+  density changes by under 5 %, so nothing real is lost. The pressure is
+  solved; the **skin friction is a turbulent flat-plate law** applied to the
+  solved pressure field, and the result's notes give the two parts of C_d
+  separately. The law assumes a smooth surface and a turbulent boundary
+  layer; a rough 3D print has more friction.
+
+  Results from versions before this one are too high in C_d at these speeds:
+  SU2's wall functions and the limited upwind scheme used then put false
+  pressure on fin edges and at the tail, several times the real drag on a
+  finned rocket, and shifted the centre of pressure with it. Mesh and solve
+  such cases again.
+
+  Checked on a 6:1 spheroid, whose answer is known: C_d (on frontal area)
+  about 0.09 against the textbook 0.07, where the old settings gave 0.146.
+  Expect C_d to be somewhat high rather than low.
 - **Mach 0.3 to 0.8** — JST central differencing with scalar dissipation.
   Efficient in smooth subsonic flow.
 - **At and above Mach 0.8** — Roe upwind with second-order MUSCL

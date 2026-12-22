@@ -34,6 +34,7 @@ import numpy as np
 
 from backend.runner import RunOutcome, SolverFailedError, SolverRunner, SolverTimeoutError
 from backend.mesh_info import read_mesh_info
+from backend.skin_friction import friction_coefficients
 from backend.su2_config import (
     INCOMPRESSIBLE_MACH_MAX,
     build_config_for_request,
@@ -42,6 +43,7 @@ from backend.su2_config import (
     wall_markers_of_mesh,
     write_config,
 )
+from backend.su2_mesh import MeshAssemblyError
 from backend.su2_parser import (
     AVERAGED_COEFFICIENTS,
     ConvergenceMonitor,
@@ -50,6 +52,7 @@ from backend.su2_parser import (
     history_per_marker,
     parse_forces_breakdown,
     parse_forces_breakdown_per_marker,
+    parse_friction_breakdown,
     parse_history_csv,
     relative_residual_drop,
     window_statistics,
@@ -644,8 +647,7 @@ def run_aero_case(
         notes.append(
             f"Mach {request.flow.mach():.2f} is below "
             f"{INCOMPRESSIBLE_MACH_MAX:g}, so this was solved incompressible "
-            "(constant density). A compressible solver's numerical dissipation "
-            "swamps the physics at low Mach and overstated C_d several times."
+            "(constant density)."
         )
     elif request.flow.mach() < LOW_MACH_LIMIT:
         notes.append(
@@ -684,6 +686,17 @@ def run_aero_case(
         reference_length_m=request.reference.reference_length_m or reference_length_m,
     )
     notes.extend(averaging.notes)
+    if solves_incompressible(request.flow.mach(), request.solver):
+        notes.append(
+            _model_skin_friction(
+                request, local_mesh, working_directory, coefficients,
+                marker_coefficients,
+                reference_area_m2=request.reference.reference_area_m2 or reference_area_m2,
+                reference_length_m=(
+                    request.reference.reference_length_m or reference_length_m
+                ),
+            )
+        )
     result = _build_result(
         request=request,
         sim_id=sim_id or working_directory.name,
@@ -708,6 +721,75 @@ def run_aero_case(
         notes.append(f"Stopped as converged: {stage.monitor.reason}.")
     return result.model_copy(
         update={"rescued": stage.rescued, "notes": notes + result.notes}
+    )
+
+
+def _model_skin_friction(
+    request: AeroRunRequest,
+    mesh_path: Path,
+    working_directory: Path,
+    coefficients: dict[str, float],
+    marker_coefficients: dict[str, dict[str, float]],
+    reference_area_m2: float,
+    reference_length_m: float,
+) -> str:
+    """Swap the solver's unresolved friction for the plate law's, in place.
+
+    Returns the note that says what was done, or why it could not be: without
+    it the drag is short of its friction, and that must not pass unsaid.
+    """
+    flow = request.flow
+    state = flow.atmosphere()
+    alpha, beta = math.radians(flow.aoa_deg), math.radians(flow.sideslip_deg)
+    drag_axis = np.array(
+        [math.cos(alpha) * math.cos(beta), math.sin(beta), math.sin(alpha) * math.cos(beta)]
+    )
+    lift_axis = np.array([-math.sin(alpha), 0.0, math.cos(alpha)])
+    side_axis = np.array(
+        [-math.sin(beta) * math.cos(alpha), math.cos(beta), -math.sin(beta) * math.sin(alpha)]
+    )
+    try:
+        resolved = parse_friction_breakdown(working_directory / FORCES_BREAKDOWN_FILENAME)
+        modelled = friction_coefficients(
+            mesh_path,
+            working_directory / "surface_flow.csv",
+            direction=drag_axis,
+            speed_ms=flow.speed_ms(),
+            density_kg_m3=state.density_kg_m3,
+            kinematic_viscosity_m2_s=state.kinematic_viscosity_m2_s,
+            reference_area_m2=reference_area_m2,
+            reference_length_m=reference_length_m,
+            moment_origin=np.asarray(solver_moment_origin(request), dtype=float),
+        )
+    except (OSError, ValueError, MeshAssemblyError) as error:
+        return (
+            f"Skin friction could not be added ({error}). The drag is pressure "
+            "drag only and comes out too low; the centre of pressure is unaffected."
+        )
+
+    for values in modelled.values():
+        force = np.array([values["cfx"], values["cfy"], values["cfz"]])
+        values["cd"] = float(force @ drag_axis)
+        values["cl"] = float(force @ lift_axis)
+        values["cs"] = float(force @ side_axis)
+    total = {
+        name: sum(values[name] for values in modelled.values())
+        for name in AVERAGED_COEFFICIENTS
+    }
+
+    def swap(target: dict[str, float], new: dict[str, float], old: dict[str, float]) -> None:
+        for name, value in new.items():
+            if name in target:
+                target[name] += value - old.get(name, 0.0)
+
+    swap(coefficients, total, resolved.get("", {}))
+    for marker, target in marker_coefficients.items():
+        if marker in modelled:
+            swap(target, modelled[marker], resolved.get(marker, {}))
+    return (
+        f"C_d {coefficients['cd']:.3f} = {coefficients['cd'] - total['cd']:.3f} pressure "
+        f"(solved) + {total['cd']:.3f} skin friction (smooth turbulent plate law on "
+        "the solved pressure field)."
     )
 
 
@@ -846,9 +928,14 @@ def _rescue(
     scheme has something sane to reconstruct from.
     """
     solver = request.solver
+    # The first stage hands its solution to the second, so both must solve the
+    # same equations: naming Roe for a low-Mach case would run it compressible
+    # and restart the incompressible solver from density and energy.
+    incompressible = solves_incompressible(request.flow.mach(), solver)
+    scheme = "upwind" if incompressible else "Roe"
     notes = [
         f"The first attempt diverged ({first_attempt.divergence_reason}). "
-        f"It was retried automatically as a first-order Roe stage starting "
+        f"It was retried automatically as a first-order {scheme} stage starting "
         f"at CFL {solver.rescue_cfl:g}, growing {RESCUE_CFL_GROWTH:g}x per "
         f"iteration to at most {RESCUE_CFL_MAX:g}, for "
         f"{solver.rescue_iterations} iterations, followed by a second-order "
@@ -865,7 +952,7 @@ def _rescue(
     stage_a = run_stage(
         replace(
             solver,
-            convective_scheme=ConvectiveScheme.ROE,
+            convective_scheme=None if incompressible else ConvectiveScheme.ROE,
             muscl=False,
             cfl_number=solver.rescue_cfl,
             cfl_growth=RESCUE_CFL_GROWTH,
@@ -890,7 +977,7 @@ def _rescue(
         raise AeroSolverError(
             "the solve diverged twice: first with the regular settings "
             f"({first_attempt.divergence_reason}), then again in the "
-            f"first-order Roe rescue at CFL {solver.rescue_cfl:g} growing "
+            f"first-order {scheme} rescue at CFL {solver.rescue_cfl:g} growing "
             f"{RESCUE_CFL_GROWTH:g}x to {RESCUE_CFL_MAX:g} "
             f"({stage_a.divergence_reason}), at iteration "
             f"{stage_a.last_iteration}. A first-order scheme at that CFL "
