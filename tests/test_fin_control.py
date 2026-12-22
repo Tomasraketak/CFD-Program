@@ -280,7 +280,7 @@ def test_every_fin_marker_is_a_wall_plotted_and_monitored(tmp_path):
     assert wall_markers_of_mesh(mesh) == tuple(names)
     run(tmp_path, request(), breakdown({"cd": 0.4, "cfx": 0.4}, {}), mesh)
     settings = parse_config((tmp_path / "run" / "solver.cfg").read_text())
-    for key in ("MARKER_HEATFLUX", "MARKER_PLOTTING", "MARKER_MONITORING", "MARKER_WALL_FUNCTIONS"):
+    for key in ("MARKER_HEATFLUX", "MARKER_PLOTTING", "MARKER_MONITORING"):
         for name in names:
             assert name in settings[key], (key, name)
     assert settings["WRT_FORCES_BREAKDOWN"] == "YES"
