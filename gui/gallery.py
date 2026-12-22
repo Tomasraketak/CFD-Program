@@ -360,6 +360,13 @@ class GraphicsTab(QtWidgets.QWidget):
         self.export_button.clicked.connect(self.export_selected)
         self.export_run_button = QtWidgets.QPushButton("Export all from this run …")
         self.export_run_button.clicked.connect(self.export_run)
+        self.claude_button = QtWidgets.QPushButton("For Claude …")
+        self.claude_button.setToolTip(
+            "Write ONE Markdown file with everything about this run (results, "
+            "forces per surface, convergence, load along the body, warnings) "
+            "to drop into a Claude chat; the file is also put on the clipboard"
+        )
+        self.claude_button.clicked.connect(lambda: self.export_for_claude())
         self.copy_button = QtWidgets.QPushButton("Copy")
         self.copy_button.setToolTip("Copy the image to the clipboard")
         self.copy_button.clicked.connect(self.copy_selected)
@@ -375,8 +382,9 @@ class GraphicsTab(QtWidgets.QWidget):
         )
         self.delete_button.clicked.connect(lambda: self.delete_selected())
         for button in (
-            self.export_button, self.export_run_button, self.copy_button,
-            self.open_button, self.folder_button, self.delete_button,
+            self.export_button, self.export_run_button, self.claude_button,
+            self.copy_button, self.open_button, self.folder_button,
+            self.delete_button,
         ):
             buttons.addWidget(button)
         buttons.addStretch(1)
@@ -679,6 +687,46 @@ class GraphicsTab(QtWidgets.QWidget):
         if written:
             self._remember_export_directory(Path(directory))
             self.statusMessage.emit(f"Exported {len(written)} images to {directory}")
+        return written
+
+    def _current_run_id(self) -> str | None:
+        """The run of the selected image, or the run chosen for rendering."""
+        source = self.selected_path()
+        if source is not None:
+            return Path(source).parent.parent.name
+        chosen = self.run_combo.currentData()
+        return str(chosen) if chosen else None
+
+    def export_for_claude(self, directory: Path | str | None = None) -> Path | None:
+        """Write the one-file digest of the current run for an assistant."""
+        from core.share_digest import write_share_digest
+
+        run = self._current_run_id()
+        if not run:
+            return None
+        try:
+            record = self.store.get(run)
+        except Exception as error:  # noqa: BLE001 - not a stored run
+            QtWidgets.QMessageBox.warning(self, "For Claude", f"{run}: {error}")
+            return None
+        if directory is None:
+            directory = QtWidgets.QFileDialog.getExistingDirectory(
+                self, f"Save the Claude file of {run}", self._export_directory()
+            )
+            if not directory:
+                return None
+        try:
+            written = write_share_digest([record], Path(directory) / f"{run}_for_claude.md")
+        except Exception as error:  # noqa: BLE001 - show it, do not crash the window
+            QtWidgets.QMessageBox.warning(self, "For Claude", str(error))
+            return None
+        mime = QtCore.QMimeData()
+        mime.setUrls([QtCore.QUrl.fromLocalFile(str(written))])
+        QtWidgets.QApplication.clipboard().setMimeData(mime)
+        self._remember_export_directory(written.parent)
+        self.statusMessage.emit(
+            f"Wrote {written.name}; it is on the clipboard, paste it into Claude"
+        )
         return written
 
     def copy_selected(self) -> None:

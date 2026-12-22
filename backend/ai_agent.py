@@ -267,7 +267,13 @@ Working rules:
   not a low CFL, because the adaptive ramp decides where it goes.
 - To save or export results to a folder (e.g. "next to the STEP files"),
   call export_results with that folder and the record ids; never say you
-  cannot write files.
+  cannot write files. Its reply names claude_file: ONE Markdown file that
+  condenses all exported results (forces, per-surface loads, convergence,
+  load along the body, warnings). When the operator wants to show results to
+  Claude or another assistant, or asks for "one file", give them that path.
+- Below Mach 0.3 the solver is incompressible and writes no Mach field; the
+  Mach slice computes it from the velocity, and 'velocity_slice' draws the
+  air speed in m/s, which is the clearer picture at low speed.
 - Show the operator ONE orientation preview per conversation, before the
   first mesh: call preview_orientation (largest angle you will run), say in
   a sentence what the picture shows, ask whether the air direction and tilt

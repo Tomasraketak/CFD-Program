@@ -847,7 +847,8 @@ modelem diskrétní fáze (DPM), je ve **[Studii krytu SPS30](SPS30_STUDY_GUIDE.
 | Režim | Ukazuje |
 |---|---|
 | `surface_pressure` | C_p nebo absolutní tlak na tělese |
-| `mach_slice` | Machovo číslo v rovině řezu, s izočarami |
+| `mach_slice` | Machovo číslo v rovině řezu, s izočarami (u nestlačitelných výpočtů dopočtené z rychlosti) |
+| `velocity_slice` | Rychlost vzduchu v m/s v rovině řezu; pod Mach 0,3 názornější |
 | `schlieren` | Gradient hustoty v rovině řezu, jako schlieren snímek z aerodynamického tunelu |
 
 **Proč schlieren pro rázy.** Štíhlá ogivální špička při Mach 1,3 vytvoří
@@ -893,6 +894,7 @@ jsou seřazené od nejnovějšího, s náhledy, a vybraný se ukáže zvětšen�
 |---|---|
 | **Export …** | Uloží kopii kamkoli, jako PNG (beze změny) nebo JPEG |
 | **Export all from this run …** | Zkopíruje všechny obrázky daného výpočtu do složky |
+| **For Claude …** | Zapíše jeden soubor Markdown se vším o výpočtu (výsledky, síly po plochách, konvergence, zatížení podél těla, varování) a dá ho do schránky, aby šel vložit do chatu s Claude |
 | **Copy** | Vloží obrázek do schránky, např. do zprávy |
 | **Open** | Otevře ho v systémovém prohlížeči (také dvojklikem) |
 | **Show folder** | Otevře složku, kde je obrázek uložen |
