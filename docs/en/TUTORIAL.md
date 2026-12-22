@@ -384,6 +384,7 @@ Four kinds of image are available:
 |---|---|---|
 | `surface_pressure` | Pressure or C_p on the body | Where the loads are |
 | `mach_slice` | Mach number on a cutting plane | Expansion fans, the wake, flow speed |
+| `velocity_slice` | Air speed in m/s on a cutting plane | Low-speed flow, the wake, where air speeds up |
 | `schlieren` | Density gradient on a cutting plane | Shock waves — the clearest view of them |
 | `streamlines` | Flow paths | Separation, and airflow into the sensor intake |
 | `thermal` | Temperature contours | The sensor case |

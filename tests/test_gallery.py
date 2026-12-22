@@ -317,3 +317,21 @@ def test_several_images_can_be_picked_and_deleted(graphics_tab, store):
     assert sorted(deleted) == sorted([first, second])
     assert not first.exists() and not second.exists() and keep.exists()
     assert graphics_tab.image_list.count() == 1
+
+
+def test_for_claude_writes_one_file_of_the_selected_run(graphics_tab, store, tmp_path):
+    record = store.create("aero", {"aoa_deg": 6.0})
+    record.path("result.json").write_text('{"cd": 2.62}')
+    write_png(record.path("renders", "mach_slice_side.png"))
+    graphics_tab.refresh(force=True)
+    graphics_tab.select_image(record.path("renders", "mach_slice_side.png"))
+
+    written = graphics_tab.export_for_claude(tmp_path)
+    assert written == tmp_path / f"{record.record_id}_for_claude.md"
+    assert '"cd": 2.62' in written.read_text(encoding="utf-8")
+    clipboard = QtWidgets.QApplication.clipboard()
+    urls = clipboard.mimeData().urls()
+    # Clear it again: Qt's offscreen platform crashes on exit while the
+    # clipboard still holds mime data that was set from Python.
+    clipboard.clear()
+    assert urls and Path(urls[0].toLocalFile()) == written

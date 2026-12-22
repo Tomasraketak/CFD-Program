@@ -2263,7 +2263,10 @@ def _run_sps30_action(
         "Render a publication-quality image from a completed simulation. "
         "Modes: 'surface_pressure' (body Cp or absolute pressure), "
         "'mach_slice' (cutting plane showing oblique shocks and "
-        "Prandtl-Meyer expansion), 'schlieren' (density gradient on the "
+        "Prandtl-Meyer expansion; Mach is computed from the velocity for "
+        "incompressible runs, which write none), 'velocity_slice' (air "
+        "speed in m/s on the cutting plane -- the clearer picture below "
+        "Mach 0.3), 'schlieren' (density gradient on the "
         "cutting plane, like a wind-tunnel schlieren photograph -- the "
         "clearest picture of a shock wave, and the one to use when asked to "
         "show one), 'streamlines' (seeded flow paths coloured "
@@ -2294,8 +2297,8 @@ def generate_cfd_visualization(
         as the sweep lists it ("<sweep_id>-003"): every sweep point keeps
         its full solution, so there is no need to re-run it to draw it.
     visualization_type:
-        'surface_pressure', 'mach_slice', 'schlieren', 'streamlines' or
-        'thermal'.
+        'surface_pressure', 'mach_slice', 'velocity_slice', 'schlieren',
+        'streamlines' or 'thermal'.
     camera_view:
         'isometric', 'front', 'back', 'side', 'top', 'bottom',
         'nose_quarter' or 'tail_quarter'.
@@ -2793,15 +2796,24 @@ _EXPORT_LIGHT_SUFFIXES = (".csv", ".json", ".dat", ".txt", ".png", ".cfg", ".log
         "STEP files. destination: absolute folder path (created if missing). "
         "record_ids: ids from list_runs or earlier tool replies; empty = the "
         "last 20 aero and sweep records. include_meshes also copies mesh.su2 "
-        "and flow-field files (large)."
+        "and flow-field files (large). It also writes ONE Markdown file, "
+        "for_claude_<time>.md, that condenses every exported record (results, "
+        "per-surface forces, convergence, sweep tables, surface load along "
+        "the body, warnings) so the operator can hand the whole result to an "
+        "assistant as a single file; give its path to the operator."
     ),
 )
 def export_results(
     destination: str,
     record_ids: list[str] | None = None,
     include_meshes: bool = False,
+    claude_file: bool = True,
 ) -> dict[str, Any]:
-    """Copy records' result files to ``destination``."""
+    """Copy records' result files to ``destination``.
+
+    With ``claude_file`` a single digest of all the records is written too
+    (:func:`core.share_digest.write_share_digest`).
+    """
     import csv
     import shutil
 
@@ -2868,10 +2880,21 @@ def export_results(
             writer = csv.DictWriter(handle, fieldnames=columns)
             writer.writeheader()
             writer.writerows(summary_rows)
+    digest_path = None
+    digest_error = None
+    if claude_file and records:
+        from core.share_digest import write_share_digest
+
+        try:
+            digest_path = write_share_digest(records, target)
+        except Exception as error:  # noqa: BLE001 - the copies are still useful
+            digest_error = str(error)
     return _ok(
         destination=str(target),
         records=copied,
         summary_csv=str(summary_path) if summary_path else None,
+        claude_file=str(digest_path) if digest_path else None,
+        claude_file_error=digest_error,
         files_copied=sum(len(v) for v in copied.values()),
     )
 

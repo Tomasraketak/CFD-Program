@@ -1059,6 +1059,9 @@ def test_results_are_exported_next_to_the_step_files(store, tmp_path):
     assert not (out / record.record_id / "mesh.su2").exists()
     summary = (out / "summary.csv").read_text()
     assert "center_of_pressure_rocket_z" in summary and "-0.578" in summary
+    claude = Path(reply["claude_file"])
+    assert claude.is_file() and claude.suffix == ".md"
+    assert record.record_id in claude.read_text(encoding="utf-8")
 
 
 def test_a_fin_sweep_point_can_be_drawn_by_the_id_its_table_reports(store, monkeypatch, tmp_path):
