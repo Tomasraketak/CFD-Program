@@ -1160,7 +1160,8 @@ def _apply_sizing_fields(
     # inwards from the edges, the size of a fin's rim spread over the whole body.
     gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", -3)
     gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
-    smallest = nominal * mesh.leading_edge_refinement
+    general_minimum = nominal * mesh.leading_edge_refinement
+    smallest = general_minimum
     gmsh.option.setNumber("Mesh.MeshSizeMax", nominal * mesh.farfield_size_multiplier)
 
     fields: list[int] = []
@@ -1216,6 +1217,17 @@ def _apply_sizing_fields(
         )
         fields.append(near)
     gmsh.option.setNumber("Mesh.MeshSizeMin", smallest)
+    if smallest < general_minimum:
+        # The floor above is one number for the whole model, and it is also
+        # what stops the curvature sizing on 6 mm landing-leg tubes. So the
+        # finer floor holds on the fins only.
+        on_fins = {(2, tag) for tag in fin_tags}
+        on_fins |= {(1, tag) for tag in _fin_rim_curves(fin_tags)}
+
+        def size(dim: int, tag: int, x: float, y: float, z: float, lc: float) -> float:
+            return lc if (dim, tag) in on_fins else max(lc, general_minimum)
+
+        gmsh.model.mesh.setSizeCallback(size)
 
     # Hold a fine size on the body itself, coarsening outwards.
     if wall_tags:

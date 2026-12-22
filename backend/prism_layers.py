@@ -525,6 +525,54 @@ def _proximity_limits(
     return limits * PROXIMITY_SAFETY
 
 
+def _size_classes(radii: np.ndarray) -> list[np.ndarray]:
+    """Indices grouped so that sizes within a group differ at most twofold."""
+    octave = np.floor(np.log2(np.maximum(radii, 1.0e-300))).astype(np.int64)
+    return [np.flatnonzero(octave == value) for value in np.unique(octave)]
+
+
+def _flat_neighbours(
+    tree: cKDTree, targets: np.ndarray, radius: float | np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """``(target index, tree index)`` of every tree point within ``radius``."""
+    found = tree.query_ball_point(targets, radius, workers=-1, return_sorted=False)
+    counts = np.fromiter((len(group) for group in found), dtype=np.int64, count=len(found))
+    # Flattened list by list: a generator over every element took tens of
+    # millions of Python steps on a rocket with legs.
+    near = [np.asarray(group, dtype=np.int64) for group in found if len(group)]
+    return (
+        np.repeat(np.arange(len(found)), counts),
+        np.concatenate(near) if near else np.empty(0, dtype=np.int64),
+    )
+
+
+def _touching_spheres(
+    centres: np.ndarray, radii: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Every pair of spheres that touch, each pair once.
+
+    Searched by size class, so the radius used for small spheres is not that
+    of the largest ones: the number of candidates grows with its cube.
+    """
+    first, second = [], []
+    classes = [
+        (members, cKDTree(centres[members]), float(radii[members].max()))
+        for members in _size_classes(radii)
+    ]
+    for index, (members, tree, largest) in enumerate(classes):
+        pairs = tree.query_pairs(2.0 * largest, output_type="ndarray")
+        candidates = [(members[pairs[:, 0]], members[pairs[:, 1]])]
+        for others, _, _ in classes[index + 1:]:
+            owner, near = _flat_neighbours(tree, centres[others], radii[others] + largest)
+            candidates.append((others[owner], members[near]))
+        for one, other in candidates:
+            distance = np.linalg.norm(centres[one] - centres[other], axis=1)
+            keep = distance <= radii[one] + radii[other]
+            first.append(one[keep])
+            second.append(other[keep])
+    return np.concatenate(first), np.concatenate(second)
+
+
 def gap_thickness_limits(
     points: np.ndarray,
     triangles: np.ndarray,
@@ -532,7 +580,7 @@ def gap_thickness_limits(
     face_normals: np.ndarray,
     reach: float,
     fraction: float = GAP_FILL_FRACTION,
-    chunk: int = 20_000,
+    chunk: int = 5_000,
 ) -> np.ndarray:
     """Largest stack each vertex may grow before meeting the opposite wall.
 
@@ -554,22 +602,26 @@ def gap_thickness_limits(
     corners = points[triangles]
     centres = corners.mean(axis=1)
     radii = np.linalg.norm(corners - centres[:, None, :], axis=2).max(axis=1)
-    tree = cKDTree(centres)
-    radius = search + float(radii.max())
+    # A ray of length ``search`` lies in the ball around its midpoint. Large
+    # and small triangles are looked up separately: a 1 mm fin edge next to
+    # 8 mm body triangles would otherwise be searched for with the body's
+    # radius, and the candidate list ran to gigabytes.
+    classes = [
+        (members, cKDTree(centres[members]), 0.5 * search + float(radii[members].max()))
+        for members in _size_classes(radii)
+    ]
     for begin in range(0, vertex_count, chunk):
         vertices = np.arange(begin, min(vertex_count, begin + chunk))
-        neighbours = tree.query_ball_point(
-            points[vertices], radius, workers=-1, return_sorted=False
-        )
-        counts = np.fromiter((len(n) for n in neighbours), dtype=np.int64, count=len(vertices))
-        if not counts.sum():
-            continue
-        vertex = np.repeat(vertices, counts)
-        # Flattened list by list: a generator over every element took tens
-        # of millions of Python steps on a rocket with legs.
+        middles = points[vertices] + 0.5 * search * directions[vertices]
+        found = [
+            _flat_neighbours(tree, middles, radius) for _, tree, radius in classes
+        ]
+        vertex = vertices[np.concatenate([owner for owner, _ in found])]
         triangle = np.concatenate(
-            [np.asarray(group, dtype=np.int64) for group in neighbours if len(group)]
+            [members[near] for (members, _, _), (_, near) in zip(classes, found)]
         )
+        if not len(vertex):
+            continue
         # Skip the vertex's own triangles; they touch it by construction.
         own = (triangles[triangle] == vertex[:, None]).any(axis=1)
         facing = np.einsum("ij,ij->i", directions[vertex], face_normals[triangle]) < 0.0
@@ -691,33 +743,8 @@ def front_self_intersections(points: np.ndarray, triangles: np.ndarray) -> np.nd
     if len(triangles) < 2:
         return np.empty(0, dtype=np.int64)
 
-    # Broad phase. Most triangles are about the same size, so one radius
-    # covers nearly all pairs; the few large ones are queried on their own
-    # rather than letting them inflate the search radius for everybody.
-    typical = float(np.quantile(radii, 0.98))
-    tree = cKDTree(centres)
-    pairs = [tree.query_pairs(2.0 * typical, output_type="ndarray")]
-    largest = float(radii.max())
-    big = np.flatnonzero(radii > typical)
-    if len(big):
-        # One vectorised query on every core instead of a Python loop of
-        # one query per large triangle (a second per call on a legged rocket).
-        found = tree.query_ball_point(
-            centres[big], radii[big] + largest, workers=-1, return_sorted=False
-        )
-        lengths = np.fromiter((len(f) for f in found), dtype=np.int64, count=len(found))
-        if lengths.sum():
-            near = np.concatenate([np.asarray(f, dtype=np.int64) for f in found if len(f)])
-            owner = np.repeat(big, lengths)
-            mask = near != owner
-            pairs.append(np.column_stack([owner[mask], near[mask]]))
-    pairs = np.concatenate([p for p in pairs if len(p)] or [np.empty((0, 2), np.int64)])
-    if not len(pairs):
-        return np.empty(0, dtype=np.int64)
-    first, second = pairs[:, 0], pairs[:, 1]
-    reach = np.linalg.norm(centres[first] - centres[second], axis=1)
-    keep = reach <= radii[first] + radii[second]
-    first, second = first[keep], second[keep]
+    # Broad phase: the pairs whose bounding spheres touch.
+    first, second = _touching_spheres(centres, radii)
     # Cheap rejection before the edge tests: two triangles cannot meet when
     # all of one lies strictly on one side of the other's plane. On a front
     # that is mostly smooth this drops nearly every candidate pair, and the
