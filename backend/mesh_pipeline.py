@@ -1126,6 +1126,9 @@ CELLS_ACROSS_FIN_EDGE = 6.0
 MIN_RIM_SIZE = 0.08
 MAX_TRIANGLES_PER_FIN = 15_000
 
+# Bodies of more CAD faces than this keep the general sizes on their fins too.
+MAX_FACES_FOR_RIMS = 500
+
 # How fast the triangles grow away from the rim, metre per metre.
 RIM_GROWTH = 0.25
 
@@ -2213,9 +2216,9 @@ def _build_surface_mesh(
             # from the unscaled measurements.
             _apply_sizing_fields(
                 airframe_tags, fin_tags, cad_metrics, request, size_scale,
-                # A body that had to be cut up first is a legged rocket whose
-                # surface barely meshes; finer rims made it fail outright.
-                fin_groups=[] if split else fin_groups,
+                # Not on a rocket with legs: its surface barely meshes as it
+                # is, and finer rims made it fail or run for ever.
+                fin_groups=[] if len(wall_tags) > MAX_FACES_FOR_RIMS else fin_groups,
             )
             return (
                 body_volumes, cad_metrics, metrics, wall_tags, airframe_tags,
