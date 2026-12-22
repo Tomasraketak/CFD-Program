@@ -92,6 +92,21 @@ def test_each_fin_gets_its_own_marker_numbered_by_azimuth(tmp_path):
     assert sum(count for _, count in stage.marker_counts) == len(stage.wall_triangles)
 
 
+def test_the_blunt_edges_of_a_fin_are_resolved_across_its_thickness(separate_rocket):
+    """Two cells across a leading edge invent pressures no real flow has.
+
+    This is the coarse mesh the other tests use, whose general size at the
+    fins is 6.75 mm on a 4 mm plate; the edges must come out finer than that.
+    """
+    stage = surface(GeometryParams(step_file_path=str(separate_rocket)))
+    fins = stage.wall_points[stage.wall_triangles[stage.airframe_triangle_count:]]
+    normal = np.cross(fins[:, 1] - fins[:, 0], fins[:, 2] - fins[:, 0])
+    area = 0.5 * np.linalg.norm(normal, axis=1)
+    size = np.sqrt(4.0 / math.sqrt(3.0) * area)
+    blunt = np.abs(normal[:, 0]) > 0.8 * 2.0 * area
+    assert np.median(size[blunt]) < 0.6 * 0.004
+
+
 # ---------------------------------------------------------------------------
 # 3. Deflection
 # ---------------------------------------------------------------------------

@@ -414,7 +414,9 @@ this, at the interface's own defaults: **126.3 s → 101.6 s for the same
 
 ## Aerodynamics
 
-The convective scheme follows the regime: JST central differencing below
+Below Mach 0.3 the incompressible solver gives the pressure and a turbulent
+flat-plate law the skin friction (`backend/skin_friction.py` says why). Above
+it the convective scheme follows the regime: JST central differencing below
 Mach 0.8, Roe upwind with MUSCL reconstruction and the Venkatakrishnan
 limiter above it (plus an entropy fix so Roe cannot admit expansion shocks),
 with SST k-ω throughout and wall functions matching the y⁺ 30–60 mesh.

@@ -1425,8 +1425,13 @@ def test_low_mach_is_solved_incompressible():
         )
     )
     assert settings["SOLVER"] == "INC_RANS"
-    assert settings["CONV_NUM_METHOD_FLOW"] == "FDS"
-    assert settings["MUSCL_FLOW"] == "YES"
+    # Central, without wall functions: limited second-order FDS doubled the
+    # drag of a spheroid with a known answer, and wall functions tripled that
+    # of a finned rocket. The friction comes from backend/skin_friction.py.
+    assert settings["CONV_NUM_METHOD_FLOW"] == "JST"
+    assert settings["JST_SENSOR_COEFF"] == "( 0.5, 0.005 )"
+    assert "MARKER_WALL_FUNCTIONS" not in settings
+    assert "SLOPE_LIMITER_FLOW" not in settings
     assert settings["CONV_FIELD"] == "REL_RMS_PRESSURE"
     assert "FLUID_MODEL" not in settings and "RMS_DENSITY" not in settings["SCREEN_OUTPUT"]
     # The velocity carries the angle; AOA stays for projecting lift and drag.
@@ -1435,6 +1440,46 @@ def test_low_mach_is_solved_incompressible():
     assert v == pytest.approx(0.0, abs=1e-9)
     assert math.hypot(u, w) == pytest.approx(0.1 * 340.29, rel=1e-3)
     assert float(settings["AOA"]) == pytest.approx(7.0)
+
+
+def test_a_low_mach_rescue_stays_incompressible(tmp_path, mesh_file):
+    """Stage B restarts from stage A, so both must solve the same equations."""
+    runner = FakeRunner(
+        scripted=[
+            {"lines": diverging_rows(good=5)},
+            {
+                "lines": screen_rows(40, final_residual=-3.0),
+                "artifacts": {"restart_flow.dat": "restart"},
+            },
+            {
+                "lines": screen_rows(60, final_residual=-6.0),
+                "artifacts": {"forces_breakdown.dat": FORCES_BREAKDOWN},
+            },
+        ]
+    )
+    run_aero_case(
+        request=make_request(flow=FlowParams(velocity_value=0.15)),
+        mesh_path=mesh_file, working_directory=tmp_path / "run", runner=runner,
+        reference_area_m2=0.01, reference_length_m=0.1,
+    )
+    first, stage_a, stage_b = (
+        parse_config(str(call["config_text"])) for call in runner.calls
+    )
+    assert {c["SOLVER"] for c in (first, stage_a, stage_b)} == {"INC_RANS"}
+    assert stage_a["CONV_NUM_METHOD_FLOW"] == "FDS"
+    assert stage_a["MUSCL_FLOW"] == "NO"
+    assert stage_b["CONV_NUM_METHOD_FLOW"] == "JST"
+    assert stage_b["RESTART_SOL"] == "YES"
+
+
+def test_a_low_mach_result_without_friction_says_so(mesh_file, tmp_path):
+    runner = FakeRunner(lines=screen_rows(120), artifacts={"forces_breakdown.dat": FORCES_BREAKDOWN})
+    result = run_aero_case(
+        make_request(flow=FlowParams(velocity_value=0.1)),
+        mesh_path=mesh_file, working_directory=tmp_path / "run", runner=runner,
+        reference_area_m2=0.005, reference_length_m=0.08,
+    )
+    assert any("friction could not be added" in note for note in result.notes)
 
 
 def test_a_named_scheme_keeps_low_mach_compressible():

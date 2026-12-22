@@ -582,12 +582,25 @@ ukončit jeho tlačítkem **Stop**.
 
 Vybírá se automaticky podle Machova čísla:
 
-- **Pod Mach 0,3** — **nestlačitelný** řešič SU2 (konstantní hustota, tok
-  FDS, MUSCL druhého řádu). Numerická disipace stlačitelného řešiče roste
+- **Pod Mach 0,3** — **nestlačitelný** řešič SU2 (konstantní hustota,
+  centrální diference JST). Numerická disipace stlačitelného řešiče roste
   s rychlostí zvuku, ne s rychlostí proudění, takže při nízkém Machu přehluší
   fyziku: na Sapphire při Mach 0,1 dal stlačitelný JST C_d 2,2, nestlačitelný
   výsledek je kolem 1,3. Pod Mach 0,3 se hustota mění o méně než 5 %, takže
-  se nic skutečného neztratí.
+  se nic skutečného neztratí. Tlak se počítá řešičem; **tření o povrch dává
+  vzorec pro turbulentní rovinnou desku** použitý na spočtené tlakové pole a
+  poznámky u výsledku uvádějí obě části C_d zvlášť. Vzorec předpokládá hladký
+  povrch a turbulentní mezní vrstvu; drsný 3D tisk má tření větší.
+
+  Výsledky starších verzí mají při těchto rychlostech příliš vysoké C_d:
+  stěnové funkce SU2 a tehdejší protiproudé schéma s limiterem vytvářely na
+  hranách křidélek a na zádi falešný tlak, u rakety s křidélky několikrát
+  větší než skutečný odpor, a posouvaly i střed tlaku. Takové případy znovu
+  zesíťujte a spočítejte.
+
+  Ověřeno na elipsoidu 6:1 se známým výsledkem: C_d (na čelní plochu) kolem
+  0,09 proti tabulkovým 0,07; staré nastavení dávalo 0,146. Počítejte s tím,
+  že C_d vychází spíš o něco vyšší než nižší.
 - **Mach 0,3 až 0,8** — centrální diference JST se skalární disipací. Účinné
   v hladkém podzvukovém proudění.
 - **Od Mach 0,8 výše** — protiproudé schéma Roe s rekonstrukcí MUSCL druhého

@@ -1117,14 +1117,37 @@ def surface_centroid(points: np.ndarray, triangles: np.ndarray) -> tuple[np.ndar
 # ---------------------------------------------------------------------------
 
 
+# Cells across the thickness of a fin at its leading, trailing and tip edges.
+CELLS_ACROSS_FIN_EDGE = 6.0
+
+# Floors on that size, so a knife-edged fin cannot spend the whole cell budget
+# on its rim: a fraction of the nominal surface size, and the size at which the
+# fin would carry this many triangles if all of it were meshed that finely
+# (Gmsh carries the size of a face's edges a long way into it).
+MIN_RIM_SIZE = 0.08
+MAX_TRIANGLES_PER_FIN = 15_000
+
+
+def _fin_rim_curves(faces: list[int]) -> list[int]:
+    """Boundary curves of a fin's faces: its leading, trailing and tip edges."""
+    curves = gmsh.model.getBoundary(
+        [(2, tag) for tag in faces], combined=False, oriented=False
+    )
+    return sorted({abs(tag) for dimension, tag in curves if dimension == 1})
+
+
 def _apply_sizing_fields(
     wall_tags: list[int],
     fin_tags: list[int],
     metrics: GeometryMetrics,
     request: MeshRequest,
     size_scale: float,
+    fin_groups: list[list[int]] | None = None,
 ) -> float:
     """Install curvature and feature-distance sizing fields.
+
+    ``fin_groups`` is one face list per fin; with it, the rims of the fins
+    are resolved against each fin's own thickness.
 
     Returns the nominal surface element size the fields were built around.
     """
@@ -1133,9 +1156,11 @@ def _apply_sizing_fields(
     nominal = max(nominal, 1.0e-6)
 
     gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", mesh.curvature_points_per_2pi)
-    gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 1)
+    # Into the volume only. On surfaces the fields below set the growth; carried
+    # inwards from the edges, the size of a fin's rim spread over the whole body.
+    gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", -3)
     gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
-    gmsh.option.setNumber("Mesh.MeshSizeMin", nominal * mesh.leading_edge_refinement)
+    smallest = nominal * mesh.leading_edge_refinement
     gmsh.option.setNumber("Mesh.MeshSizeMax", nominal * mesh.farfield_size_multiplier)
 
     fields: list[int] = []
@@ -1157,6 +1182,40 @@ def _apply_sizing_fields(
             threshold, "DistMax", 0.5 * metrics.reference_diameter_m
         )
         fields.append(threshold)
+
+    # A fin's edges are only as thick as the fin. Sized like its flat sides, a
+    # 7 mm blunt leading edge gets two cells across; the solver then piles up
+    # pressures of several times the dynamic pressure on it (the physical
+    # maximum is one), and four such fins alone reported more drag than the
+    # whole rocket has. So the size there follows the fin's thickness.
+    for group in fin_groups or []:
+        # Principal half-spread of a plate: its thickness is about twice it.
+        shape = face_group_shape(group)
+        thickness = 2.0 * float(shape.extents[0])
+        edges = _fin_rim_curves(group)
+        rim_size = max(
+            thickness / CELLS_ACROSS_FIN_EDGE,
+            nominal * MIN_RIM_SIZE,
+            math.sqrt(4.0 / math.sqrt(3.0) * shape.area / MAX_TRIANGLES_PER_FIN),
+        )
+        if not edges or not 0.0 < rim_size < nominal * mesh.leading_edge_refinement:
+            continue
+        smallest = min(smallest, rim_size)
+        rim = gmsh.model.mesh.field.add("Distance")
+        gmsh.model.mesh.field.setNumbers(rim, "CurvesList", edges)
+        gmsh.model.mesh.field.setNumber(rim, "Sampling", 200)
+        near = gmsh.model.mesh.field.add("Threshold")
+        gmsh.model.mesh.field.setNumber(near, "InField", rim)
+        gmsh.model.mesh.field.setNumber(near, "SizeMin", rim_size)
+        gmsh.model.mesh.field.setNumber(near, "SizeMax", nominal)
+        gmsh.model.mesh.field.setNumber(near, "DistMin", 0.5 * thickness)
+        # Grow by about a quarter per cell: any faster and the prism columns
+        # beside the rim are skewed.
+        gmsh.model.mesh.field.setNumber(
+            near, "DistMax", 0.5 * thickness + 4.0 * (nominal - rim_size)
+        )
+        fields.append(near)
+    gmsh.option.setNumber("Mesh.MeshSizeMin", smallest)
 
     # Hold a fine size on the body itself, coarsening outwards.
     if wall_tags:
@@ -2120,7 +2179,8 @@ def _build_surface_mesh(
             # Sizing fields live in the model's coordinates, so they are built
             # from the unscaled measurements.
             _apply_sizing_fields(
-                airframe_tags, fin_tags, cad_metrics, request, size_scale
+                airframe_tags, fin_tags, cad_metrics, request, size_scale,
+                fin_groups=fin_groups,
             )
             return (
                 body_volumes, cad_metrics, metrics, wall_tags, airframe_tags,
