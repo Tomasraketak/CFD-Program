@@ -27,6 +27,7 @@ EXPECTED_LAUNCHERS = {
     "Check-Environment.bat": "--check",
     "Run-Demo.bat": "--demo",
     "Run-MCP-Server.bat": "--mcp",
+    "Connect-Claude.bat": "--connect-claude",
 }
 
 SHARED_LAUNCHER = "_launcher.cmd"

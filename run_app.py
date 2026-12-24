@@ -6,6 +6,7 @@ same installation serves a human operator and an AI agent:
 
     python run_app.py --gui      # desktop application
     python run_app.py --mcp      # MCP server on stdio
+    python run_app.py --connect-claude  # register the server with Claude
     python run_app.py --check    # report the detected toolchain
     python run_app.py --demo     # build sample CAD and mesh it
 
@@ -173,6 +174,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--mcp", action="store_true", help="run the MCP server on stdio"
     )
     mode.add_argument(
+        "--connect-claude",
+        action="store_true",
+        help="add the MCP server to Claude Desktop and Claude Code",
+    )
+    mode.add_argument(
         "--check", action="store_true", help="report the detected toolchain"
     )
     mode.add_argument(
@@ -201,6 +207,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.mcp:
         return launch_mcp()
+    if args.connect_claude:
+        from core.mcp_install import connect_claude
+
+        return connect_claude()
     if args.check:
         return report_environment(as_json=args.json)
     if args.demo:

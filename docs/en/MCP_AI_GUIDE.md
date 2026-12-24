@@ -20,7 +20,7 @@ reference.
 ## 1. What this is
 
 The Model Context Protocol (MCP) is a standard way for AI assistants to call
-external tools. AeroThermalStudio ships an MCP server exposing **eighteen
+external tools. AeroThermalStudio ships an MCP server exposing **twenty-four
 tools** covering everything the desktop program can do: CAD import, meshing,
 aerodynamic and thermal simulation, rendering, parametric sweeps, and project
 and settings management.
@@ -49,7 +49,21 @@ be loaded by an agent.
 
 ## 2. Setup
 
-### Claude Desktop
+### One click
+
+Run `Setup.bat` once, then **`Connect-Claude.bat`**. It adds the server to
+Claude Desktop (and to Claude Code, if installed), keeps your other
+connectors and saves a backup of the old config file. Quit Claude completely,
+including the tray icon, and start it again. Run it again if you move the
+folder. The same from a terminal: `python run_app.py --connect-claude`.
+
+Claude Code started inside the project folder also picks the server up from
+`.mcp.json` and asks you to approve it.
+
+This is a local connector: Claude starts the program on your computer and no
+network port is opened. claude.ai in a web browser cannot use it.
+
+### Claude Desktop by hand
 
 Edit the MCP configuration file:
 
@@ -118,7 +132,7 @@ it while the assistant is working.
 
 ## 3. Tool reference
 
-All eighteen tools return a JSON object with an `ok` field. On failure,
+All twenty-four tools return a JSON object with an `ok` field. On failure,
 `ok: false` and `error` carries a message intended to be acted on.
 
 ### 3.1 `set_geometry_and_mesh`
@@ -587,6 +601,36 @@ by the **For Claude …** button in the Graphics tab.
 | `include_meshes` | bool | false (also copy `mesh.su2` and flow fields) |
 | `claude_file` | bool | true (write the one-file digest) |
 
+### 3.19 `start_job` / 3.20 `job_status` / 3.21 `cancel_job`
+
+Long work in the background, so the client does not time out.
+`start_job(tool, arguments)` returns a `job_id` at once; jobs run one at a
+time. `job_status(job_id, wait_seconds, log_lines)` returns the state
+(`queued`, `running`, `done`, `failed`, `cancelled`), solver progress and, when
+finished, the tool's full reply. Without `job_id` it lists all jobs.
+`cancel_job(job_id)` drops a queued job or kills the running solver. Meshing
+cannot be interrupted. Jobs end when the server does; finished results stay
+in the run registry.
+
+### 3.22 `delete_records`
+
+`delete_records(record_ids, confirm)` permanently removes runs and their
+files. Without `confirm=true` nothing is deleted.
+
+### 3.23 `create_sample_geometry`
+
+`create_sample_geometry(kind, path)` writes the sample `rocket` or
+`enclosure` STEP file.
+
+### 3.24 `control_window`
+
+`control_window(action, path, record_id, tab)` drives the desktop window:
+`launch`, `state`, `screenshot`, `show_tab`, `open_project`, `open_run`,
+`show_study`, `show_image`, `load_cad`, `close`. To fill in the window's
+settings, use `save_project` and then `open_project`. Opening a project and
+closing do not ask about unsaved changes. A window opened before this feature
+existed must be restarted once.
+
 ## 4. Worked workflows
 
 ### 4.1 Single simulation
@@ -828,7 +872,7 @@ results with that context rather than as measurements.
 
 ## 9. The built-in assistant
 
-The same eighteen tools also back an assistant **inside the program**, on the
+Eighteen of these tools also back an assistant **inside the program**, on the
 **AI Assistant** tab. It is for an operator who wants to type a request and
 have it carried out without running an external MCP client at all.
 

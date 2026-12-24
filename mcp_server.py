@@ -18,6 +18,8 @@ import json
 import math
 import re
 import os
+import subprocess
+import sys
 import time
 import traceback
 from pathlib import Path
@@ -26,6 +28,7 @@ from typing import Any, Sequence
 from mcp.server.mcpserver import MCPServer
 
 from backend.aero_solver import run_aero_case
+from backend.mcp_jobs import JobManager
 from backend.mesh_pipeline import generate_mesh
 from backend.runner import SolverRunner, SU2Runner
 from backend.sweep import run_parametric_sweep
@@ -34,6 +37,7 @@ from backend.thermal_solver import (
     estimate_sensor_bias,
     run_thermal_case,
 )
+from core import gui_bridge
 from core.version import program_revision
 from core.frames import AXIS_CONVENTION, Frame
 from core.models import (
@@ -98,7 +102,9 @@ server = MCPServer(
         "set_geometry_and_mesh to prepare a mesh, then "
         "run_aerodynamic_simulation or run_sensor_thermal_simulation, then "
         "generate_cfd_visualization to render the result. Use "
-        "run_parametric_sweep for drag polars and Mach curves. All lengths "
+        "run_parametric_sweep for drag polars and Mach curves. Run anything "
+        "long through start_job, then job_status. control_window drives the "
+        "desktop window the operator sees. All lengths "
         "are metres, angles degrees, temperatures Celsius unless a field name "
         "says otherwise."
     ),
@@ -3278,6 +3284,11 @@ def update_settings(
     autosave_projects: bool | None = None,
     live_thermal_preview: bool | None = None,
     show_environment_warning: bool | None = None,
+    solver_max_iterations: int | None = None,
+    ai_model: str | None = None,
+    ai_confirm_long_tools: bool | None = None,
+    ai_retry_attempts: int | None = None,
+    ai_max_tool_rounds: int | None = None,
 ) -> dict[str, Any]:
     """Update selected preferences.
 
@@ -3292,6 +3303,11 @@ def update_settings(
     confirm_on_exit, autosave_projects, live_thermal_preview,
     show_environment_warning:
         Interface behaviour toggles.
+    solver_max_iterations:
+        Iteration limit for solves started through these tools.
+    ai_model, ai_confirm_long_tools, ai_retry_attempts, ai_max_tool_rounds:
+        Behaviour of the assistant built into the program. Its API key is
+        deliberately not reachable from here.
     """
     settings = load_settings(_store().root, refresh=True)
     changes = {
@@ -3303,17 +3319,296 @@ def update_settings(
         "autosave_projects": autosave_projects,
         "live_thermal_preview": live_thermal_preview,
         "show_environment_warning": show_environment_warning,
+        "solver_max_iterations": solver_max_iterations,
+        "ai_model": ai_model,
+        "ai_confirm_long_tools": ai_confirm_long_tools,
+        "ai_retry_attempts": ai_retry_attempts,
+        "ai_max_tool_rounds": ai_max_tool_rounds,
     }
     applied = {key: value for key, value in changes.items() if value is not None}
 
     try:
-        updated = settings.model_copy(update=applied)
-        AppSettings(**updated.model_dump())  # revalidate the whole object
+        updated = AppSettings(**{**settings.model_dump(), **applied})
     except Exception as error:
         return _error(f"invalid settings: {error}")
 
     save_settings(updated, _store().root)
     return _ok(changed=applied, **updated.as_dict())
+
+
+# ---------------------------------------------------------------------------
+# Running the whole program from outside
+# ---------------------------------------------------------------------------
+
+_jobs = JobManager()
+
+
+@server.tool(
+    name="start_job",
+    description=(
+        "Run any other tool of this server in the background and return a "
+        "job_id at once. Use it for everything long -- meshing, solves, "
+        "sweeps, studies with action 'prepare_cfd' or 'solve_cfd' -- so the "
+        "call does not time out. Jobs run one at a time, in order. Then call "
+        "job_status; cancel_job stops one."
+    ),
+)
+def start_job(tool: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Queue a tool call.
+
+    Parameters
+    ----------
+    tool:
+        Name of the tool to run, e.g. 'run_parametric_sweep'.
+    arguments:
+        That tool's arguments, exactly as for a direct call.
+    """
+    if tool not in TOOL_FUNCTIONS or tool in _JOB_TOOLS:
+        allowed = sorted(set(TOOL_FUNCTIONS) - _JOB_TOOLS)
+        return _error(f"cannot run '{tool}' as a job; use one of: {', '.join(allowed)}")
+    add_solver_listener(_jobs.observe)
+    job = _jobs.submit(tool, lambda: call_tool(tool, dict(arguments or {})))
+    return _ok(**job.as_dict())
+
+
+@server.tool(
+    name="job_status",
+    description=(
+        "State of a background job (queued, running, done, failed, "
+        "cancelled), its elapsed time, solver progress and -- once finished -- "
+        "the tool's full reply. Without job_id, lists every job of this "
+        "session. wait_seconds (up to 50) waits for the job to finish before "
+        "answering, instead of polling repeatedly."
+    ),
+)
+def job_status(
+    job_id: str | None = None, wait_seconds: float = 0.0, log_lines: int = 10
+) -> dict[str, Any]:
+    """Report on background jobs.
+
+    Parameters
+    ----------
+    job_id:
+        Job returned by start_job; omit to list all.
+    wait_seconds:
+        How long to wait for it to finish, at most 50.
+    log_lines:
+        How many recent solver output lines to include.
+    """
+    if job_id is None:
+        jobs = [{k: v for k, v in job.as_dict().items() if k != "result"}
+                for job in _jobs.all()]
+        return _ok(jobs=jobs)
+    job = _jobs.get(job_id)
+    if job is None:
+        return _error(f"no job '{job_id}'; jobs do not survive a server restart")
+    job.done.wait(min(max(wait_seconds, 0.0), 50.0))
+    return _ok(**job.as_dict(log_lines))
+
+
+@server.tool(
+    name="cancel_job",
+    description=(
+        "Stop a background job. A queued job never starts and a running "
+        "solver is killed. Meshing cannot be interrupted: it finishes its "
+        "current mesh, and no solve follows."
+    ),
+)
+def cancel_job(job_id: str) -> dict[str, Any]:
+    """Cancel a background job.
+
+    Parameters
+    ----------
+    job_id:
+        Job returned by start_job.
+    """
+    job = _jobs.cancel(job_id)
+    if job is None:
+        return _error(f"no job '{job_id}'")
+    return _ok(**job.as_dict())
+
+
+@server.tool(
+    name="delete_records",
+    description=(
+        "Permanently delete stored runs (meshes, simulations, sweeps, "
+        "studies) with all their files. Cannot be undone: ask the operator "
+        "first, then pass confirm=true."
+    ),
+)
+def delete_records(record_ids: list[str], confirm: bool = False) -> dict[str, Any]:
+    """Delete records from the run registry.
+
+    Parameters
+    ----------
+    record_ids:
+        Ids as shown by list_runs.
+    confirm:
+        Must be true; set it only after the operator agreed.
+    """
+    if not record_ids:
+        return _error("no record_ids given")
+    store = _store()
+    # All ids are checked before anything is removed, so a typo deletes nothing.
+    for record_id in record_ids:
+        if not re.fullmatch(RUN_ID_PATTERN, record_id):
+            return _error(f"'{record_id}' is not a record id")
+        try:
+            store.get(record_id)
+        except RecordNotFoundError as error:
+            return _error(str(error))
+    if not confirm:
+        return _error(
+            "nothing deleted: ask the operator, then repeat with confirm=true",
+            would_delete=record_ids,
+        )
+    for record_id in record_ids:
+        store.delete(record_id)
+    return _ok(deleted=record_ids)
+
+
+@server.tool(
+    name="create_sample_geometry",
+    description=(
+        "Write one of the program's sample STEP files, to try the tools "
+        "without CAD of your own: 'rocket' (finned reference rocket) or "
+        "'enclosure' (BMP580 sensor housing)."
+    ),
+)
+def create_sample_geometry(kind: str = "rocket", path: str | None = None) -> dict[str, Any]:
+    """Create sample CAD.
+
+    Parameters
+    ----------
+    kind:
+        'rocket' or 'enclosure'.
+    path:
+        Destination .step file; defaults to the samples folder.
+    """
+    from backend.sample_geometry import (
+        create_reference_rocket_step,
+        create_sensor_enclosure_step,
+    )
+
+    builders = {
+        "rocket": (create_reference_rocket_step, "reference_rocket.step"),
+        "enclosure": (create_sensor_enclosure_step, "sensor_enclosure.step"),
+    }
+    if kind not in builders:
+        return _error(f"unknown kind '{kind}'; use rocket or enclosure")
+    build, filename = builders[kind]
+    target = Path(path).expanduser() if path else _store().root / "samples" / filename
+    if path and target.suffix.lower() not in (".step", ".stp"):
+        return _error(f"path must end in .step or .stp, got {target.name}")
+    try:
+        build(target)
+    except Exception as error:  # noqa: BLE001
+        return _error(str(error))
+    return _ok(step_file_path=str(target), kind=kind)
+
+
+_WINDOW_ACTIONS = (
+    "launch", "state", "screenshot", "show_tab", "open_project", "open_run",
+    "show_study", "show_image", "load_cad", "close",
+)
+
+
+def _launch_window() -> dict[str, Any]:
+    """Start the desktop program and wait until it reports in."""
+    root = _store().root
+    if gui_bridge.gui_is_running(root):
+        return _ok(already_running=True)
+    project_root = Path(__file__).resolve().parent
+    # Standard streams are cut off: the server's own carry the MCP protocol.
+    options: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "cwd": str(project_root),
+    }
+    if sys.platform == "win32":
+        options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        options["start_new_session"] = True
+    process = subprocess.Popen(
+        [sys.executable, str(project_root / "run_app.py"), "--gui", "--no-update"],
+        **options,
+    )
+    deadline = time.monotonic() + 45.0
+    while time.monotonic() < deadline:
+        if gui_bridge.gui_is_running(root):
+            return _ok(launched=True)
+        if process.poll() is not None:
+            return _error(
+                f"the window closed while starting (exit code {process.returncode}); "
+                "run AeroThermalStudio.bat by hand to see why"
+            )
+        time.sleep(0.25)
+    return _error("the window did not report in within 45 s")
+
+
+@server.tool(
+    name="control_window",
+    description=(
+        "Drive the desktop window the operator sees. action: 'launch' (open "
+        "the program), 'state' (current tab, project, CAD file, mesh), "
+        "'screenshot' (PNG of the window, returned as image_path), 'show_tab' "
+        "(tab: aerodynamics, sensor, assistant, graphics), 'open_project' "
+        "(path; replaces what is in the window, unsaved changes are lost), "
+        "'open_run' (record_id of a mesh or simulation), 'show_study' "
+        "(record_id of a shield or SPS30 study), 'show_image' (path), "
+        "'load_cad' (path of a STEP file), 'close' (no save question). To fill "
+        "in the window's settings, save_project then open_project."
+    ),
+)
+def control_window(
+    action: str,
+    path: str | None = None,
+    record_id: str | None = None,
+    tab: str | None = None,
+) -> dict[str, Any]:
+    """Operate the running desktop program.
+
+    Parameters
+    ----------
+    action:
+        What to do; see the tool description.
+    path:
+        File for open_project, show_image and load_cad, or where to write
+        the screenshot.
+    record_id:
+        For open_run and show_study.
+    tab:
+        For show_tab.
+    """
+    action = (action or "").strip().lower()
+    if action not in _WINDOW_ACTIONS:
+        return _error(f"unknown action '{action}'; use {', '.join(_WINDOW_ACTIONS)}")
+    if action == "launch":
+        return _launch_window()
+    needed = {
+        "open_project": ("path", path), "show_image": ("path", path),
+        "load_cad": ("path", path), "open_run": ("record_id", record_id),
+        "show_study": ("record_id", record_id), "show_tab": ("tab", tab),
+    }.get(action)
+    if needed and not needed[1]:
+        return _error(f"action '{action}' needs {needed[0]}")
+    root = _store().root
+    if not gui_bridge.gui_is_running(root):
+        return _error("the program is not open; call control_window with action='launch'")
+    if action == "screenshot":
+        path = path or str(root / "screenshots" / f"window-{time.time_ns()}.png")
+        if Path(path).suffix.lower() != ".png":
+            return _error("the screenshot path must end in .png")
+    # Relative paths would be resolved against the window's folder, not ours.
+    if path:
+        path = str(Path(path).expanduser().resolve())
+    arguments = {
+        key: value
+        for key, value in {"path": path, "record_id": record_id, "tab": tab}.items()
+        if value
+    }
+    return gui_bridge.send_command(action, arguments, root)
 
 
 # ---------------------------------------------------------------------------
@@ -3352,7 +3647,19 @@ TOOL_FUNCTIONS: dict[str, Any] = {
     "list_saved_projects": list_saved_projects,
     "get_settings": get_settings,
     "update_settings": update_settings,
+    "start_job": start_job,
+    "job_status": job_status,
+    "cancel_job": cancel_job,
+    "delete_records": delete_records,
+    "create_sample_geometry": create_sample_geometry,
+    "control_window": control_window,
 }
+
+_JOB_TOOLS = frozenset({"start_job", "job_status", "cancel_job"})
+
+# For outside clients only. The built-in assistant already runs inside the
+# window, asks before long work and has its own Stop button.
+EXTERNAL_ONLY_TOOLS = _JOB_TOOLS | {"delete_records", "control_window"}
 
 # Tools that start a long computation. The assistant asks before running one
 # of these, because a sweep can occupy the machine for half an hour and a user

@@ -49,6 +49,7 @@ On Windows, double-click the launchers:
 | `Create-Desktop-Shortcut.bat` | Create a Desktop shortcut with the application icon |
 | `Check-Environment.bat` | Report the detected toolchain |
 | `Run-MCP-Server.bat` | MCP server for AI agents |
+| `Connect-Claude.bat` | Adds that server to Claude Desktop and Claude Code (run once) |
 | `Run-Tests.bat` | Run the test suite |
 
 Or from a terminal on any platform:
@@ -666,6 +667,15 @@ values against the published tables, exact y⁺ sizing round trips, a force
 through a hinge line producing zero hinge torque, a normal force located
 exactly at its application station, and the roof energy balance closing at the
 solved temperature.
+
+---
+
+## Control from Claude (MCP)
+
+After `Setup.bat`, run `Connect-Claude.bat` once and restart Claude. Claude can
+then run every calculation and drive the desktop window. See
+[docs/en/MCP_AI_GUIDE.md](docs/en/MCP_AI_GUIDE.md) /
+[česky](docs/cs/MCP_AI_GUIDE.md).
 
 ---
 

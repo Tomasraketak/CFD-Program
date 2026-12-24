@@ -76,6 +76,7 @@ from gui.workers import (
     SweepWorker,
     ThermalWorker,
 )
+from gui.remote_control import RemoteControl
 
 APP_NAME = "AeroThermalStudio"
 
@@ -2752,6 +2753,8 @@ def run_gui(argv: list[str] | None = None) -> int:
     app = build_application(argv)
     window = MainWindow()
     window.show()
+    # Lets the MCP server drive this window (core/gui_bridge.py).
+    RemoteControl(window).start()
     return app.exec()
 
 

@@ -55,7 +55,7 @@ def test_schemas_come_from_the_mcp_server():
     """One registration drives the GUI, MCP and the assistant alike."""
     schemas = build_tool_schemas()
     names = {schema["function"]["name"] for schema in schemas}
-    assert names == set(mcp_server.TOOL_FUNCTIONS)
+    assert names == set(mcp_server.TOOL_FUNCTIONS) - mcp_server.EXTERNAL_ONLY_TOOLS
 
 
 def test_every_schema_is_a_usable_function_definition():

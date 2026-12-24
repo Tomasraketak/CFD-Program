@@ -908,7 +908,8 @@ def build_tool_schemas() -> list[dict[str, Any]]:
 
     schemas: list[dict[str, Any]] = []
     for tool in tools:
-        if tool.name not in mcp_server.TOOL_FUNCTIONS:
+        if (tool.name not in mcp_server.TOOL_FUNCTIONS
+                or tool.name in mcp_server.EXTERNAL_ONLY_TOOLS):
             continue
         schemas.append(
             {
