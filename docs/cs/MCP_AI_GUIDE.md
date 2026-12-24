@@ -20,7 +20,7 @@ Jak program ovládat z AI asistenta a kompletní přehled nástrojů.
 
 Model Context Protocol (MCP) je standardní způsob, jak AI asistenti volají
 externí nástroje. AeroThermalStudio obsahuje MCP server, který vystavuje
-**osmnáct nástrojů** pokrývajících vše, co umí program: import CAD, síťování,
+**dvacet čtyři nástrojů** pokrývajících vše, co umí program: import CAD, síťování,
 aerodynamickou i tepelnou simulaci, vykreslování, parametrické studie a správu
 projektů a nastavení.
 
@@ -47,7 +47,21 @@ výpočtů, takže síť vytvořená agentem se otevře v rozhraní a projekt ul
 
 ## 2. Nastavení
 
-### Claude Desktop
+### Jedním kliknutím
+
+Jednou spusť `Setup.bat`, potom **`Connect-Claude.bat`**. Přidá server do
+Claude Desktop (a do Claude Code, je-li nainstalovaný), ostatní konektory
+ponechá a starý konfigurační soubor zazálohuje. Claude pak úplně ukonči (i z
+ikony u hodin) a spusť znovu. Po přesunutí složky ho spusť znovu. Totéž z
+terminálu: `python run_app.py --connect-claude`.
+
+Claude Code spuštěný ve složce projektu najde server i přes `.mcp.json` a
+zeptá se na jeho povolení.
+
+Jde o místní konektor: Claude spouští program na tvém počítači a neotevírá se
+žádný síťový port. claude.ai ve webovém prohlížeči ho použít nemůže.
+
+### Claude Desktop ručně
 
 Upravte konfigurační soubor MCP:
 
@@ -116,7 +130,7 @@ asistent pracuje.
 
 ## 3. Přehled nástrojů
 
-Všech osmnáct nástrojů vrací JSON objekt s polem `ok`. Při selhání je
+Všech dvacet čtyři nástrojů vrací JSON objekt s polem `ok`. Při selhání je
 `ok: false` a `error` nese zprávu určenou k jednání.
 
 ### 3.1 `set_geometry_and_mesh`
@@ -583,6 +597,35 @@ stagnační tlak. Stejný soubor zapíše tlačítko **For Claude …** v zálo�
 | `include_meshes` | bool | false (kopírovat i `mesh.su2` a pole proudění) |
 | `claude_file` | bool | true (zapsat souhrn do jednoho souboru) |
 
+### 3.19 `start_job` / 3.20 `job_status` / 3.21 `cancel_job`
+
+Dlouhá práce na pozadí, aby klientovi nevypršel časový limit.
+`start_job(tool, arguments)` hned vrátí `job_id`; úlohy běží po jedné.
+`job_status(job_id, wait_seconds, log_lines)` vrací stav (`queued`, `running`,
+`done`, `failed`, `cancelled`), průběh řešiče a po skončení celou odpověď
+nástroje. Bez `job_id` vypíše všechny úlohy. `cancel_job(job_id)` zahodí
+čekající úlohu nebo ukončí běžící řešič. Síťování přerušit nejde. Úlohy končí
+se serverem; hotové výsledky zůstávají v registru běhů.
+
+### 3.22 `delete_records`
+
+`delete_records(record_ids, confirm)` trvale smaže běhy i s jejich soubory.
+Bez `confirm=true` se nesmaže nic.
+
+### 3.23 `create_sample_geometry`
+
+`create_sample_geometry(kind, path)` zapíše vzorový STEP `rocket` nebo
+`enclosure`.
+
+### 3.24 `control_window`
+
+`control_window(action, path, record_id, tab)` ovládá okno programu:
+`launch`, `state`, `screenshot`, `show_tab`, `open_project`, `open_run`,
+`show_study`, `show_image`, `load_cad`, `close`. Nastavení v okně se vyplní
+přes `save_project` a potom `open_project`. Otevření projektu ani zavření se
+neptají na neuložené změny. Okno otevřené před touto verzí je potřeba jednou
+restartovat.
+
 ## 4. Hotové postupy
 
 ### 4.1 Jedna simulace
@@ -821,7 +864,7 @@ kontextem, ne jako měření.
 
 ## 9. Vestavěný asistent
 
-Těchto osmnáct nástrojů pohání i asistenta **přímo v programu**, v záložce
+Osmnáct z těchto nástrojů pohání i asistenta **přímo v programu**, v záložce
 **AI Assistant**. Je pro obsluhu, která chce napsat požadavek a nechat ho
 provést, aniž by vůbec spouštěla externího MCP klienta.
 

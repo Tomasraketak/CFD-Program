@@ -43,6 +43,12 @@ SUPPORTING_TOOLS = {
     "radiation_shield_study",
     "sps30_housing_study",
     "run_fin_deflection_sweep",
+    "start_job",
+    "job_status",
+    "cancel_job",
+    "delete_records",
+    "create_sample_geometry",
+    "control_window",
 }
 
 EXPECTED_TOOLS = SPECIFIED_TOOLS | SUPPORTING_TOOLS
