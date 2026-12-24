@@ -42,7 +42,7 @@ naladěno: výchozích 10 MPI procesů, sítě dimenzované na výpočet 3–8 m
 1. Složku `CFD-Program` umístěte natrvalo — například do
    `C:\AeroThermalStudio`. Vyhněte se OneDrive a synchronizovaným složkám,
    výstupy simulací jsou velké a neustále se mění.
-2. Dvakrát klikněte na **`Setup.bat`**. Zkontroluje počítač, nainstaluje
+2. Dvakrát klikněte na **`Setup.bat`** (spuštění programu to udělá i samo). Zkontroluje počítač, nainstaluje
    Python balíčky a nabídne stažení SU2. Napoprvé to trvá několik minut.
 3. Dvakrát klikněte na **`Check-Environment.bat`**. Chcete vidět:
 

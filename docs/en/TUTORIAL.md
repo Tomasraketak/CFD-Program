@@ -41,7 +41,7 @@ solves.
 1. Put the `CFD-Program` folder somewhere permanent — for example
    `C:\AeroThermalStudio`. Avoid OneDrive or Documents folders that sync, as
    simulation output is large and changes constantly.
-2. Double-click **`Setup.bat`**. It checks your machine, installs the Python
+2. Double-click **`Setup.bat`** (starting the program also does this by itself). It checks your machine, installs the Python
    packages and offers to fetch SU2. This takes a few minutes the first time.
 3. Double-click **`Check-Environment.bat`**. You want to see:
 

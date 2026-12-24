@@ -672,7 +672,8 @@ solved temperature.
 
 ## Control from Claude (MCP)
 
-After `Setup.bat`, run `Connect-Claude.bat` once and restart Claude. Claude can
+Open the program and restart Claude: starting it installs what is missing (what
+`Setup.bat` does) and connects Claude (`Connect-Claude.bat`). Claude can
 then run every calculation and drive the desktop window. See
 [docs/en/MCP_AI_GUIDE.md](docs/en/MCP_AI_GUIDE.md) /
 [česky](docs/cs/MCP_AI_GUIDE.md).

@@ -3525,6 +3525,9 @@ def _launch_window() -> dict[str, Any]:
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
         "cwd": str(project_root),
+        # This server already runs, so setup is done; installing now would
+        # also outlast the wait below.
+        "env": {**os.environ, "ATS_NO_AUTOSETUP": "1"},
     }
     if sys.platform == "win32":
         options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP

@@ -49,7 +49,9 @@ výpočtů, takže síť vytvořená agentem se otevře v rozhraní a projekt ul
 
 ### Jedním kliknutím
 
-Jednou spusť `Setup.bat`, potom **`Connect-Claude.bat`**. Přidá server do
+Otevři program (`AeroThermalStudio.bat`). Při startu sám doinstaluje, co chybí,
+a připojí Claude; vypnout to jde přes `ATS_NO_AUTOSETUP=1`.
+**`Connect-Claude.bat`** dělá jen to připojení. Přidá server do
 Claude Desktop (a do Claude Code, je-li nainstalovaný), ostatní konektory
 ponechá a starý konfigurační soubor zazálohuje. Claude pak úplně ukonči (i z
 ikony u hodin) a spusť znovu. Po přesunutí složky ho spusť znovu. Totéž z
