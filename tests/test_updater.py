@@ -38,17 +38,12 @@ def test_nothing_new_leaves_the_program_as_it_is(checkout):
     assert not result.updated and "up to date" in result.message
 
 
-def test_a_new_commit_is_pulled_and_setup_runs_only_when_packages_changed(checkout):
+def test_a_new_commit_is_pulled(checkout):
     origin, clone = checkout
     (origin / "a.py").write_text("x = 2\n")
     _git(origin, "commit", "-qam", "code only")
     result = updater.pull_latest()
     assert result.updated and (clone / "a.py").read_text() == "x = 2\n"
-    assert not updater.setup_needed(result)
-
-    (origin / "requirements.txt").write_text("numpy\nscipy\n")
-    _git(origin, "commit", "-qam", "packages")
-    assert updater.setup_needed(updater.pull_latest())
 
 
 def test_a_zip_download_is_not_touched(tmp_path, monkeypatch):

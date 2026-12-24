@@ -51,7 +51,9 @@ be loaded by an agent.
 
 ### One click
 
-Run `Setup.bat` once, then **`Connect-Claude.bat`**. It adds the server to
+Open the program (`AeroThermalStudio.bat`). On start it installs what is
+missing and connects Claude by itself; `ATS_NO_AUTOSETUP=1` switches that off.
+**`Connect-Claude.bat`** does the connecting alone. It adds the server to
 Claude Desktop (and to Claude Code, if installed), keeps your other
 connectors and saves a backup of the old config file. Quit Claude completely,
 including the tray icon, and start it again. Run it again if you move the

@@ -222,6 +222,12 @@ def main(argv: list[str] | None = None) -> int:
             restarted = update_and_restart(["--gui"])
             if restarted is not None:
                 return restarted
+        from core.autosetup import prepare
+
+        # Setup.bat and Connect-Claude.bat, without having to run them.
+        restarted = prepare(["--gui", "--no-update"])
+        if restarted is not None:
+            return restarted
         return launch_gui()
 
     # No mode given: show the environment and the available modes.
